@@ -11,8 +11,11 @@ function buildSingleFile() {
     { id: './src/config', file: path.join(root, 'src/config.js') },
     { id: './src/security', file: path.join(root, 'src/security.js') },
     { id: './src/filesystem', file: path.join(root, 'src/filesystem.js') },
+    { id: './src/git', file: path.join(root, 'src/git.js') },
     { id: './src/onlyoffice', file: path.join(root, 'src/onlyoffice.js') },
     { id: './src/viewerUtils', file: path.join(root, 'src/viewerUtils.js') },
+    { id: './src/editorUtils', file: path.join(root, 'src/editorUtils.js') },
+    { id: './src/gitUi', file: path.join(root, 'src/gitUi.js') },
     { id: './src/win11Assets', file: path.join(root, 'src/win11Assets.js') },
     { id: './src/htmlGenerator', file: path.join(root, 'src/htmlGenerator.js') },
     { id: './src/router', file: path.join(root, 'src/router.js') },
@@ -27,7 +30,9 @@ function buildSingleFile() {
     .readFileSync(path.join(root, 'server.js'), 'utf8')
     .replace(/require\(['"]\.\/src\/(config|router)['"]\)/g, "localRequire('./src/$1')");
 
+  const zipLibrary = fs.readFileSync(require.resolve('jszip/dist/jszip.min.js'), 'utf8');
   const bundle = `// Standalone single-file build (local Node.js server + Vercel serverless handler)
+const __OFFICE_JSZIP__ = ${JSON.stringify(zipLibrary)};
 const __modules = {
 ${wrappedModules.join(',\n')}
 };

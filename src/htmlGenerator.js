@@ -1,5 +1,6 @@
 const { renderViewerStyles, renderViewerClientScript } = require('./viewerUtils');
 const { renderEditorStyles, renderEditorClientScript } = require('./editorUtils');
+const { renderGitStyles, renderGitStudioHtml, renderGitClientScript } = require('./gitUi');
 const { BUILTIN_WALLPAPERS, renderWin11IconHelpers } = require('./win11Assets');
 
 /**
@@ -951,6 +952,7 @@ function renderStyles() {
     .empty { text-align: center; color: var(--muted); padding: 48px 16px; }
     ${renderViewerStyles()}
     ${renderEditorStyles()}
+    ${renderGitStyles()}
   `;
 }
 
@@ -1012,6 +1014,9 @@ function renderBody() {
             <div class="cmd-divider"></div>
             <button id="copyCurrentPathBtn" class="cmd-bar-flat" title="Copy current folder path">📋 Copy Folder Path</button>
             <button id="openCurrentVsCodeBtn" class="cmd-bar-flat" title="Open current folder in Visual Studio Code">💻 Open in VS Code</button>
+            <button id="openCurrentGhosttyBtn" class="cmd-bar-flat" title="Open current folder in Ghostty">👻 Ghostty</button>
+            <button id="openCurrentTerminalBtn" class="cmd-bar-flat" title="Open current folder in Terminal">🖥️ Terminal</button>
+            <button id="openCurrentGitBtn" class="cmd-bar-flat" title="Open Git Studio for this repository" style="display:none;color:#34d399">🌿 Git Studio</button>
           </div>
           <div class="cmd-group">
             <select id="sortSelect" title="Sort files">
@@ -1049,6 +1054,8 @@ function renderBody() {
             <div id="contentArea" class="content"></div>
           </main>
         </div>
+
+        ${renderGitStudioHtml()}
 
         <div class="explorer-statusbar">
           <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1">
@@ -1215,6 +1222,7 @@ function renderClientScript() {
       currentPath: '',
       currentRelativePath: '',
       parentPath: null,
+      isGitRepo: false,
       entries: [],
       viewMode: 'list',
       showHidden: false,
@@ -1254,6 +1262,9 @@ function renderClientScript() {
       itemCountText: document.getElementById('itemCountText'),
       currentPathText: document.getElementById('currentPathText'),
       openCurrentVsCodeBtn: document.getElementById('openCurrentVsCodeBtn'),
+      openCurrentGhosttyBtn: document.getElementById('openCurrentGhosttyBtn'),
+      openCurrentTerminalBtn: document.getElementById('openCurrentTerminalBtn'),
+      openCurrentGitBtn: document.getElementById('openCurrentGitBtn'),
       copyCurrentPathBtn: document.getElementById('copyCurrentPathBtn'),
       openWallpaperBtn: document.getElementById('openWallpaperBtn'),
       openServerBtn: document.getElementById('openServerBtn'),
@@ -1440,6 +1451,21 @@ function renderClientScript() {
       }
     }
 
+    async function openInTerminal(relativePath, label, app = 'auto') {
+      try {
+        const res = await fetch(buildApiUrl('/api/open-terminal', { path: relativePath || '', app }), {
+          method: 'POST',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || res.statusText || 'Failed to open terminal');
+        }
+        showToast('Opening in ' + (data.app || 'Terminal') + ': ' + (label || data.path));
+      } catch (err) {
+        showToast('Error: ' + err.message);
+      }
+    }
+
     function formatSize(bytes) {
       if (!bytes) return '—';
       const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -1463,10 +1489,27 @@ function renderClientScript() {
       return parts[parts.length - 1] || 'Home';
     }
 
+    function syncExplorerTabView(tab) {
+      const isGit = Boolean(tab && tab.type === 'git');
+      const win = el.explorerWindow;
+      const nav = win.querySelector('.nav-bar');
+      const cmd = win.querySelector('.command-bar');
+      const layout = win.querySelector('.layout');
+      const status = win.querySelector('.explorer-statusbar');
+      if (nav) nav.style.display = isGit ? 'none' : '';
+      if (cmd) cmd.style.display = isGit ? 'none' : '';
+      if (layout) layout.style.display = isGit ? 'none' : '';
+      if (status) status.style.display = isGit ? 'none' : '';
+      if (gitEl && gitEl.view) {
+        gitEl.view.classList.toggle('active', isGit);
+      }
+    }
+
     function createTab(initialPath = '', switchTo = true) {
       const id = 'tab-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
       const tab = {
         id,
+        type: 'folder',
         path: initialPath,
         title: getFolderTitle(initialPath),
         history: [initialPath],
@@ -1476,10 +1519,35 @@ function renderClientScript() {
       if (switchTo) {
         state.activeTabId = id;
         renderTabs();
+        syncExplorerTabView(tab);
         browse(initialPath, { recordHistory: false });
       } else {
         renderTabs();
       }
+      return tab;
+    }
+
+    function openGitTab(relativePath = '') {
+      const cleanPath = relativePath === '.' ? '' : (relativePath || '');
+      const existing = state.tabs.find((t) => t.type === 'git' && t.path === cleanPath);
+      if (existing) {
+        switchTab(existing.id);
+        return existing;
+      }
+      const id = 'tab-git-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const tab = {
+        id,
+        type: 'git',
+        path: cleanPath,
+        title: getFolderTitle(cleanPath, state.currentPath) + ' — Git',
+        history: [cleanPath],
+        historyIndex: 0,
+      };
+      state.tabs.push(tab);
+      state.activeTabId = id;
+      renderTabs();
+      syncExplorerTabView(tab);
+      loadGitStudio(cleanPath);
       return tab;
     }
 
@@ -1488,7 +1556,12 @@ function renderClientScript() {
       if (!tab) return;
       state.activeTabId = tabId;
       renderTabs();
-      browse(tab.path, { recordHistory: false });
+      syncExplorerTabView(tab);
+      if (tab.type === 'git') {
+        loadGitStudio(tab.path);
+      } else {
+        browse(tab.path, { recordHistory: false });
+      }
     }
 
     function closeTab(tabId) {
@@ -1502,7 +1575,12 @@ function renderClientScript() {
       if (state.activeTabId === tabId) {
         const nextTab = state.tabs[Math.min(idx, state.tabs.length - 1)];
         state.activeTabId = nextTab.id;
-        browse(nextTab.path, { recordHistory: false });
+        syncExplorerTabView(nextTab);
+        if (nextTab.type === 'git') {
+          loadGitStudio(nextTab.path);
+        } else {
+          browse(nextTab.path, { recordHistory: false });
+        }
       }
       renderTabs();
     }
@@ -1512,8 +1590,11 @@ function renderClientScript() {
       state.tabs.forEach((tab) => {
         const tabEl = document.createElement('div');
         tabEl.className = 'win-tab' + (tab.id === state.activeTabId ? ' active' : '');
+        const iconHtml = tab.type === 'git'
+          ? '<span style="font-size:13px;line-height:1">🌿</span>'
+          : '<span class="w11-icon" style="width:15px;height:15px">' + WIN11_SVG.folder + '</span>';
         tabEl.innerHTML =
-          '<span class="w11-icon" style="width:15px;height:15px">' + WIN11_SVG.folder + '</span>' +
+          iconHtml +
           '<span class="win-tab-title"></span>' +
           '<button class="win-tab-close" title="Close tab">✕</button>';
         tabEl.querySelector('.win-tab-title').textContent = tab.title || 'Home';
@@ -1611,6 +1692,10 @@ function renderClientScript() {
         state.currentPath = data.currentPath;
         state.currentRelativePath = data.relativePath === '.' ? '' : data.relativePath;
         state.parentPath = data.parentPath;
+        state.isGitRepo = Boolean(data.isGitRepo);
+        if (el.openCurrentGitBtn) {
+          el.openCurrentGitBtn.style.display = state.isGitRepo ? 'inline-flex' : 'none';
+        }
         state.entries = (data.entries || []).map((entry) => ({
           ...entry,
           extension: entry.extension || (entry.name && entry.name.includes('.') ? '.' + entry.name.split('.').pop().toLowerCase() : ''),
@@ -1738,6 +1823,21 @@ function renderClientScript() {
           vsCodeBtn.title = 'Open folder in Visual Studio Code';
           vsCodeBtn.onclick = (e) => { e.stopPropagation(); openInVsCode(entry.relativePath, entry.name); };
           actions.appendChild(vsCodeBtn);
+
+          const termBtn = document.createElement('button');
+          termBtn.textContent = '🖥️ Terminal';
+          termBtn.title = 'Open folder in Ghostty / Terminal';
+          termBtn.onclick = (e) => { e.stopPropagation(); openInTerminal(entry.relativePath, entry.name, 'auto'); };
+          actions.appendChild(termBtn);
+
+          if (entry.hasGit) {
+            const gitBtn = document.createElement('button');
+            gitBtn.textContent = '🌿 Git';
+            gitBtn.title = 'Open Git Studio';
+            gitBtn.style.color = '#34d399';
+            gitBtn.onclick = (e) => { e.stopPropagation(); openGitTab(entry.relativePath); };
+            actions.appendChild(gitBtn);
+          }
         } else {
           const openBtn = document.createElement('button');
           openBtn.textContent = '👁 Open';
@@ -1779,6 +1879,21 @@ function renderClientScript() {
           vsCodeBtn.title = 'Open folder in Visual Studio Code';
           vsCodeBtn.onclick = (e) => { e.stopPropagation(); openInVsCode(entry.relativePath, entry.name); };
           cardActions.appendChild(vsCodeBtn);
+
+          const termBtn = document.createElement('button');
+          termBtn.textContent = '🖥️ Terminal';
+          termBtn.title = 'Open folder in Ghostty / Terminal';
+          termBtn.onclick = (e) => { e.stopPropagation(); openInTerminal(entry.relativePath, entry.name, 'auto'); };
+          cardActions.appendChild(termBtn);
+
+          if (entry.hasGit) {
+            const gitBtn = document.createElement('button');
+            gitBtn.textContent = '🌿 Git';
+            gitBtn.title = 'Open Git Studio';
+            gitBtn.style.color = '#34d399';
+            gitBtn.onclick = (e) => { e.stopPropagation(); openGitTab(entry.relativePath); };
+            cardActions.appendChild(gitBtn);
+          }
         }
 
         grid.appendChild(card);
@@ -1899,7 +2014,7 @@ function renderClientScript() {
         mountModeSwitcher(
           [
             { id: 'preview', label: '👁 Preview' },
-            { id: 'edit', label: '✏️ Built-in Editor' },
+            { id: 'edit', label: '✏️ Local Basic Editor' },
             { id: 'onlyoffice', label: '🧩 OnlyOffice Web' },
           ],
           'preview',
@@ -1915,9 +2030,7 @@ function renderClientScript() {
                 return r.arrayBuffer();
               });
               if (mode === 'edit') {
-                if (entry.category === 'excel') await renderExcelEditor(stage, buffer, entry, downloadUrl);
-                else if (entry.category === 'word') await renderWordEditor(stage, buffer, entry, downloadUrl);
-                else await renderPowerPointEditor(stage, buffer, entry, downloadUrl);
+                await renderLocalOfficeEditor(stage, buffer, entry);
                 el.modalBody._activeSaveHandler = stage._activeSaveHandler;
               } else {
                 if (entry.category === 'excel') await renderExcelViewer(stage, buffer, entry, downloadUrl);
@@ -2056,6 +2169,27 @@ function renderClientScript() {
       }
       openInVsCode(state.currentRelativePath, state.currentPath);
     };
+    el.openCurrentGhosttyBtn.onclick = () => {
+      if (!state.currentPath) {
+        showToast('Error: No folder loaded');
+        return;
+      }
+      openInTerminal(state.currentRelativePath, state.currentPath, 'ghostty');
+    };
+    el.openCurrentTerminalBtn.onclick = () => {
+      if (!state.currentPath) {
+        showToast('Error: No folder loaded');
+        return;
+      }
+      openInTerminal(state.currentRelativePath, state.currentPath, 'terminal');
+    };
+    el.openCurrentGitBtn.onclick = () => {
+      if (!state.currentPath) {
+        showToast('Error: No folder loaded');
+        return;
+      }
+      openGitTab(state.currentRelativePath);
+    };
     el.copyCurrentPathBtn.onclick = () => copyText(state.currentPath, 'Folder path copied');
     el.openWallpaperBtn.onclick = openWallpaperStudio;
     el.openServerBtn.onclick = openServerSettings;
@@ -2184,6 +2318,8 @@ function renderClientScript() {
         el.startMenu.classList.remove('open');
       }
     });
+
+    ${renderGitClientScript()}
 
     // Boot Windows 11 Desktop & Explorer
     initWin11ChromeIcons();

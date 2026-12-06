@@ -4,10 +4,33 @@ const { IS_VERCEL, ROOT_DIR } = require('./config');
 const {
   browseDirectory,
   getQuickRoots,
+  openFolderInTerminal,
   openFolderInVsCode,
   saveFileBuffer,
   streamFileResponse,
 } = require('./filesystem');
+const {
+  cherryPick,
+  commitChanges,
+  createBranch,
+  discardChanges,
+  fetchOrPull,
+  getBranches,
+  getCommitDiff,
+  getCommits,
+  getGitCredentialsStatus,
+  getGitDiff,
+  getGitStatus,
+  getStashDiff,
+  listStashes,
+  pushOrPublish,
+  rebaseBranch,
+  resolveGitRepoRoot,
+  squashCommits,
+  stageFiles,
+  stashAction,
+  switchBranch,
+} = require('./git');
 const {
   buildOnlyOfficeConfig,
   checkOnlyOfficeStatus,
@@ -138,6 +161,95 @@ async function searchUnsplashWallpapers(query, page = 1, fetchImpl = globalThis.
 }
 
 /**
+ * Read and parse a JSON request body safely.
+ */
+async function readJsonBody(req) {
+  const rawBody = await readRequestBody(req);
+  if (!rawBody.length) return {};
+  try {
+    return JSON.parse(rawBody.toString('utf8'));
+  } catch {
+    const err = new Error('Invalid JSON body.');
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+/**
+ * Handle Git API GET and POST endpoints.
+ */
+async function handleGitRoute(req, res, parsedUrl, rootDir, options) {
+  const pathname = parsedUrl.pathname;
+  const gitOptions = options.gitOptions || {};
+
+  const getHandlers = {
+    '/api/git/status': async (repoRoot) => {
+      const [status, credentials] = await Promise.all([
+        getGitStatus(repoRoot, gitOptions),
+        getGitCredentialsStatus(repoRoot, gitOptions),
+      ]);
+      return { repoRoot, status, credentials };
+    },
+    '/api/git/credentials': (repoRoot) => getGitCredentialsStatus(repoRoot, gitOptions),
+    '/api/git/diff': (repoRoot) =>
+      getGitDiff(
+        repoRoot,
+        parsedUrl.searchParams.get('file') || '',
+        {
+          staged: parsedUrl.searchParams.get('staged') === '1',
+          untracked: parsedUrl.searchParams.get('untracked') === '1',
+        },
+        gitOptions
+      ),
+    '/api/git/branches': (repoRoot) => getBranches(repoRoot, gitOptions),
+    '/api/git/commits': (repoRoot) =>
+      getCommits(
+        repoRoot,
+        {
+          limit: parsedUrl.searchParams.get('limit') || 40,
+          branch: parsedUrl.searchParams.get('branch') || '',
+        },
+        gitOptions
+      ),
+    '/api/git/commit-diff': (repoRoot) =>
+      getCommitDiff(repoRoot, parsedUrl.searchParams.get('sha') || '', gitOptions),
+    '/api/git/stashes': (repoRoot) => listStashes(repoRoot, gitOptions),
+    '/api/git/stash-diff': (repoRoot) =>
+      getStashDiff(repoRoot, parsedUrl.searchParams.get('ref') || 'stash@{0}', gitOptions),
+  };
+
+  const postHandlers = {
+    '/api/git/stage': (repoRoot, body) => stageFiles(repoRoot, body, gitOptions),
+    '/api/git/discard': (repoRoot, body) => discardChanges(repoRoot, body, gitOptions),
+    '/api/git/commit': (repoRoot, body) => commitChanges(repoRoot, body, gitOptions),
+    '/api/git/push': (repoRoot, body) => pushOrPublish(repoRoot, body, gitOptions),
+    '/api/git/fetch': (repoRoot) => fetchOrPull(repoRoot, 'fetch', gitOptions),
+    '/api/git/pull': (repoRoot) => fetchOrPull(repoRoot, 'pull', gitOptions),
+    '/api/git/branch/create': (repoRoot, body) => createBranch(repoRoot, body, gitOptions),
+    '/api/git/branch/switch': (repoRoot, body) => switchBranch(repoRoot, body.name, gitOptions),
+    '/api/git/stash': (repoRoot, body) => stashAction(repoRoot, body, gitOptions),
+    '/api/git/cherry-pick': (repoRoot, body) => cherryPick(repoRoot, body, gitOptions),
+    '/api/git/squash': (repoRoot, body) => squashCommits(repoRoot, body, gitOptions),
+    '/api/git/rebase': (repoRoot, body) => rebaseBranch(repoRoot, body, gitOptions),
+  };
+
+  const handler = req.method === 'GET' ? getHandlers[pathname] : req.method === 'POST' ? postHandlers[pathname] : null;
+  if (!handler) return false;
+
+  try {
+    const body = req.method === 'POST' ? await readJsonBody(req) : {};
+    const reqPath = parsedUrl.searchParams.get('path') ?? body.path ?? '';
+    const { repoRoot } = await resolveGitRepoRoot(reqPath, rootDir, gitOptions);
+    const payload = await handler(repoRoot, body);
+    sendJson(res, 200, payload);
+  } catch (err) {
+    const status = err.statusCode || 500;
+    sendJson(res, status, { error: err.message || 'Git operation failed' });
+  }
+  return true;
+}
+
+/**
  * Route incoming HTTP requests for both local Node.js server and Vercel serverless.
  */
 async function handleRequest(req, res, options = {}) {
@@ -153,6 +265,19 @@ async function handleRequest(req, res, options = {}) {
   const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = parsedUrl.pathname;
 
+  if (req.method === 'GET' && pathname === '/api/office/jszip') {
+    try {
+      const script = typeof __OFFICE_JSZIP__ !== 'undefined'
+        ? __OFFICE_JSZIP__
+        : await fs.promises.readFile(require.resolve('jszip/dist/jszip.min.js'), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(script);
+    } catch (err) {
+      sendJson(res, 500, { error: 'Office editor library is unavailable. Run npm install.' });
+    }
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/api/open-vscode') {
     try {
       const reqPath = parsedUrl.searchParams.get('path') || '';
@@ -163,6 +288,24 @@ async function handleRequest(req, res, options = {}) {
       sendJson(res, status, { error: err.message || 'Internal server error' });
     }
     return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/open-terminal') {
+    try {
+      const reqPath = parsedUrl.searchParams.get('path') || '';
+      const app = parsedUrl.searchParams.get('app') || 'auto';
+      const opened = await openFolderInTerminal(reqPath, rootDir, { ...options, app });
+      sendJson(res, 200, { ok: true, path: opened.path, app: opened.app });
+    } catch (err) {
+      const status = err.statusCode || 500;
+      sendJson(res, status, { error: err.message || 'Internal server error' });
+    }
+    return;
+  }
+
+  if (pathname.startsWith('/api/git/')) {
+    const handled = await handleGitRoute(req, res, parsedUrl, rootDir, options);
+    if (handled) return;
   }
 
   if (

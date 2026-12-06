@@ -354,4 +354,179 @@ test('Local File Manager server API and HTML generation', async (t) => {
     assert.match(html, /<table class="md-table">/);
     assert.match(html, /class="mermaid-render" data-mermaid="graph TD\n  A--&gt;B"/);
   });
+
+  await t.test('POST /api/open-terminal opens folder in Ghostty/Terminal and rejects invalid paths', async () => {
+    let launched = null;
+    const okRes = await invokeHandler('/api/open-terminal?path=docs&app=ghostty', rootDir, {}, 'POST', {
+      launchTerminal: async (targetPath, app) => {
+        launched = { targetPath, app };
+        return 'ghostty';
+      },
+    });
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(JSON.parse(okRes.body), {
+      ok: true,
+      path: path.join(rootDir, 'docs'),
+      app: 'ghostty',
+    });
+    assert.deepEqual(launched, { targetPath: path.join(rootDir, 'docs'), app: 'ghostty' });
+
+    const fileRes = await invokeHandler('/api/open-terminal?path=photo.png', rootDir, {}, 'POST', {
+      launchTerminal: async () => 'terminal',
+    });
+    assert.equal(fileRes.status, 400);
+
+    const traversalRes = await invokeHandler('/api/open-terminal?path=../../etc', rootDir, {}, 'POST', {
+      launchTerminal: async () => 'terminal',
+    });
+    assert.equal(traversalRes.status, 403);
+  });
+
+  await t.test('Git Desktop API: status, credentials, diff, branch, commit, stash, cherry-pick, squash, rebase, publish/push', async () => {
+    const { execFileSync } = require('child_process');
+    const { execCmd } = require('../src/git');
+
+    const bareRemote = path.join(rootDir, 'remote.git');
+    const repoDir = path.join(rootDir, 'git-repo');
+    fs.mkdirSync(bareRemote, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    execFileSync('git', ['init', '--bare'], { cwd: bareRemote });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+    execFileSync('git', ['remote', 'add', 'origin', bareRemote], { cwd: repoDir });
+
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'hello\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repoDir });
+
+    // 1. Browse detects hasGit on repo folder & isGitRepo inside it
+    const rootBrowse = await invokeHandler('/api/browse', rootDir);
+    const rootBrowseData = JSON.parse(rootBrowse.body);
+    const repoEntry = rootBrowseData.entries.find((e) => e.name === 'git-repo');
+    assert.equal(repoEntry.hasGit, true);
+
+    const repoBrowse = await invokeHandler('/api/browse?path=git-repo', rootDir);
+    assert.equal(JSON.parse(repoBrowse.body).isGitRepo, true);
+
+    // 2. Credentials check: warns when gh is not logged in
+    const unauthStatusRes = await invokeHandler('/api/git/status?path=git-repo', rootDir, {}, 'GET', {
+      gitOptions: {
+        execCmd: async (cmd, args, cwd, env) => {
+          if (cmd === 'gh') {
+            const err = new Error('You are not logged into any GitHub hosts. Run gh auth login to authenticate.');
+            err.code = 1;
+            err.stderr = err.message;
+            throw err;
+          }
+          return execCmd(cmd, args, cwd, env);
+        },
+      },
+    });
+    assert.equal(unauthStatusRes.status, 200);
+    const unauthData = JSON.parse(unauthStatusRes.body);
+    assert.equal(unauthData.credentials.needsGhLogin, true);
+    assert.match(unauthData.credentials.warning, /gh auth login/);
+
+    // Credentials check: recognizes logged-in gh user
+    const authCredRes = await invokeHandler('/api/git/credentials?path=git-repo', rootDir, {}, 'GET', {
+      gitOptions: {
+        execCmd: async (cmd, args, cwd, env) => {
+          if (cmd === 'gh') {
+            return { stdout: '', stderr: 'Logged in to github.com account octocat (keyring)' };
+          }
+          return execCmd(cmd, args, cwd, env);
+        },
+      },
+    });
+    const authCred = JSON.parse(authCredRes.body);
+    assert.equal(authCred.ghAuthenticated, true);
+    assert.equal(authCred.ghUser, 'octocat');
+    assert.equal(authCred.needsGhLogin, false);
+
+    // 3. Diff, Stage, Commit (with skipHusky), Create Branch, Publish
+    fs.writeFileSync(path.join(repoDir, 'app.js'), 'console.log(1);\n');
+    const diffRes = await invokeHandler('/api/git/diff?path=git-repo&file=app.js&untracked=1', rootDir);
+    assert.match(JSON.parse(diffRes.body).diff, /\+console\.log\(1\);/);
+
+    const branchRes = await invokeHandler('/api/git/branch/create?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ name: 'feature/test', checkout: true }),
+    });
+    assert.equal(branchRes.status, 200);
+
+    const branchesData = JSON.parse((await invokeHandler('/api/git/branches?path=git-repo', rootDir)).body);
+    assert.equal(branchesData.current, 'feature/test');
+    assert.ok(branchesData.local.some((b) => b.name === 'feature/test'));
+    assert.ok(branchesData.local.some((b) => b.name === 'main'));
+    const branchCommitsRes = await invokeHandler('/api/git/commits?path=git-repo&branch=feature%2Ftest', rootDir);
+    assert.equal(branchCommitsRes.status, 200);
+
+    await invokeHandler('/api/git/stage?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ files: ['app.js'], stage: true }),
+    });
+    const commit1 = await invokeHandler('/api/git/commit?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ message: 'feat: add app', skipHusky: true }),
+    });
+    assert.equal(commit1.status, 200);
+
+    // Add a second commit to test squash
+    fs.writeFileSync(path.join(repoDir, 'app.js'), 'console.log(2);\n');
+    await invokeHandler('/api/git/commit?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ message: 'feat: update app', stageAll: true, skipHusky: true }),
+    });
+
+    // 4. Squash last 2 commits
+    const squashRes = await invokeHandler('/api/git/squash?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ count: 2, message: 'feat: squashed app', skipHusky: true }),
+    });
+    assert.equal(squashRes.status, 200);
+
+    const commitsAfterSquash = JSON.parse((await invokeHandler('/api/git/commits?path=git-repo', rootDir)).body).commits;
+    assert.equal(commitsAfterSquash.length, 2);
+    assert.equal(commitsAfterSquash[0].subject, 'feat: squashed app');
+
+    // 5. Publish branch with skipHusky
+    const publishRes = await invokeHandler('/api/git/push?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ publish: true, skipHusky: true }),
+    });
+    assert.equal(publishRes.status, 200);
+    assert.equal(JSON.parse(publishRes.body).published, true);
+
+    // 6. Stash push, list, diff, pop
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'stashed edit\n');
+    const stashPush = await invokeHandler('/api/git/stash?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ action: 'push', message: 'wip readme', includeUntracked: true }),
+    });
+    assert.equal(stashPush.status, 200);
+    const stashes = JSON.parse((await invokeHandler('/api/git/stashes?path=git-repo', rootDir)).body).stashes;
+    assert.equal(stashes.length, 1);
+    const stashDiff = JSON.parse((await invokeHandler('/api/git/stash-diff?path=git-repo&ref=stash@%7B0%7D', rootDir)).body).diff;
+    assert.match(stashDiff, /\+stashed edit/);
+    await invokeHandler('/api/git/stash?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ action: 'pop', ref: 'stash@{0}' }),
+    });
+    execFileSync('git', ['checkout', '--', 'README.md'], { cwd: repoDir });
+
+    // 7. Switch to main & cherry-pick the squashed commit from feature/test
+    const featureSha = commitsAfterSquash[0].sha;
+    await invokeHandler('/api/git/branch/switch?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ name: 'main' }),
+    });
+    const cpRes = await invokeHandler('/api/git/cherry-pick?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ sha: featureSha }),
+    });
+    assert.equal(cpRes.status, 200);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'app.js'), 'utf8'), 'console.log(2);\n');
+
+    // 8. Rebase feature/test onto main
+    await invokeHandler('/api/git/branch/switch?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ name: 'feature/test' }),
+    });
+    const rebaseRes = await invokeHandler('/api/git/rebase?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ targetBranch: 'main' }),
+    });
+    assert.equal(rebaseRes.status, 200);
+  });
 });

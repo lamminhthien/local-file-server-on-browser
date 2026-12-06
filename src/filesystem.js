@@ -53,6 +53,23 @@ async function getQuickRoots(rootDir) {
 }
 
 /**
+ * Check if a directory (or any ancestor directory) contains a .git entry.
+ */
+async function hasGitInAncestors(dirPath) {
+  let current = path.resolve(dirPath);
+  while (true) {
+    try {
+      await fsp.access(path.join(current, '.git'));
+      return true;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+  }
+}
+
+/**
  * Read a single directory entry's metadata safely.
  */
 async function readEntryMetadata(dirPath, dirent, rootDir) {
@@ -67,6 +84,16 @@ async function readEntryMetadata(dirPath, dirent, rootDir) {
     // Broken symlink or restricted item; fall back to dirent info.
   }
 
+  let hasGit = false;
+  if (isDirectory && !dirent.name.startsWith('.')) {
+    try {
+      await fsp.access(path.join(fullPath, '.git'));
+      hasGit = true;
+    } catch {
+      hasGit = false;
+    }
+  }
+
   const relativePath = path.relative(rootDir, fullPath) || '.';
   const category = isDirectory ? 'folder' : getFileCategory(fullPath);
 
@@ -75,6 +102,7 @@ async function readEntryMetadata(dirPath, dirent, rootDir) {
     path: fullPath,
     relativePath,
     isDirectory,
+    hasGit,
     category,
     mimeType: isDirectory ? 'inode/directory' : getMimeType(fullPath),
     size: stat && !isDirectory ? stat.size : 0,
@@ -136,11 +164,14 @@ async function browseDirectory(requestedPath, rootDir, options = {}) {
       ? null
       : path.dirname(targetPath);
 
+  const isGitRepo = await hasGitInAncestors(targetPath);
+
   return {
     rootDir,
     currentPath: targetPath,
     relativePath: relativeCurrent || '.',
     parentPath,
+    isGitRepo,
     breadcrumbs,
     totalItems: entries.length,
     entries,
@@ -297,6 +328,103 @@ async function launchVsCode(targetPath) {
 }
 
 /**
+ * Launch Ghostty or system Terminal for the given folder path.
+ */
+async function launchTerminal(targetPath, app = 'auto') {
+  const preferred = String(app || 'auto').toLowerCase();
+
+  if (process.platform === 'darwin') {
+    const ghosttyPaths = [
+      '/Applications/Ghostty.app',
+      path.join(os.homedir(), 'Applications', 'Ghostty.app'),
+    ];
+    const hasGhostty = ghosttyPaths.some((p) => fs.existsSync(p));
+
+    if (preferred === 'ghostty') {
+      if (!hasGhostty) {
+        const error = new Error('Ghostty.app was not found in /Applications or ~/Applications.');
+        error.statusCode = 404;
+        throw error;
+      }
+      await spawnDetached('open', ['-a', 'Ghostty', targetPath]);
+      return 'ghostty';
+    }
+
+    if (preferred === 'terminal') {
+      await spawnDetached('open', ['-a', 'Terminal', targetPath]);
+      return 'terminal';
+    }
+
+    if (hasGhostty) {
+      await spawnDetached('open', ['-a', 'Ghostty', targetPath]);
+      return 'ghostty';
+    }
+    await spawnDetached('open', ['-a', 'Terminal', targetPath]);
+    return 'terminal';
+  }
+
+  if (process.platform === 'win32') {
+    try {
+      await spawnDetached('wt.exe', ['-d', targetPath]);
+      return 'windows-terminal';
+    } catch {
+      await spawnDetached('cmd.exe', ['/c', 'start', 'cmd', '/K', `cd /d "${targetPath}"`]);
+      return 'cmd';
+    }
+  }
+
+  const candidates = preferred === 'ghostty'
+    ? [['ghostty', [`--working-directory=${targetPath}`]]]
+    : preferred === 'terminal'
+      ? [['x-terminal-emulator', ['--working-directory', targetPath]], ['gnome-terminal', ['--working-directory', targetPath]]]
+      : [['ghostty', [`--working-directory=${targetPath}`]], ['x-terminal-emulator', ['--working-directory', targetPath]], ['gnome-terminal', ['--working-directory', targetPath]]];
+
+  for (const [cmd, args] of candidates) {
+    try {
+      await spawnDetached(cmd, args);
+      return cmd;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+  const error = new Error('No supported terminal emulator (Ghostty/Terminal) was found.');
+  error.statusCode = 500;
+  throw error;
+}
+
+/**
+ * Validate a folder inside rootDir and open it in Ghostty or Terminal.
+ */
+async function openFolderInTerminal(requestedPath, rootDir, options = {}) {
+  if (IS_VERCEL) {
+    const error = new Error('Opening a local terminal is only supported on a local server.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const targetPath = resolveSafePath(requestedPath, rootDir);
+
+  let stat;
+  try {
+    stat = await fsp.stat(targetPath);
+  } catch (err) {
+    const error = new Error(`Directory not found: ${targetPath}`);
+    error.statusCode = err.code === 'EACCES' ? 403 : 404;
+    throw error;
+  }
+
+  if (!stat.isDirectory()) {
+    const error = new Error('Target path is not a directory.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const launcher = options.launchTerminal || launchTerminal;
+  const launchedApp = await launcher(targetPath, options.app || 'auto');
+  return { path: targetPath, app: launchedApp };
+}
+
+/**
  * Validate a folder inside rootDir and open it in Visual Studio Code.
  */
 async function openFolderInVsCode(requestedPath, rootDir, options = {}) {
@@ -375,5 +503,6 @@ module.exports = {
   buildBreadcrumbs,
   streamFileResponse,
   openFolderInVsCode,
+  openFolderInTerminal,
   saveFileBuffer,
 };
