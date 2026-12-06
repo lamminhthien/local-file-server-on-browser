@@ -67,6 +67,7 @@ const MIME_TYPES = {
   // Text / Code
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.ts': 'text/plain; charset=utf-8',
@@ -97,10 +98,11 @@ const EXTENSION_CATEGORIES = {
   video: new Set(['.mp4', '.webm', '.ogg', '.mov', '.mkv', '.m4v']),
   audio: new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.opus']),
   csv: new Set(['.csv', '.tsv']),
-  word: new Set(['.doc', '.docx']),
-  excel: new Set(['.xls', '.xlsx', '.xlsm']),
-  powerpoint: new Set(['.ppt', '.pptx']),
-  text: new Set(['.txt', '.md', '.json', '.js', '.ts', '.css', '.html', '.log', '.xml', '.yml', '.yaml']),
+  word: new Set(['.doc', '.docx', '.odt', '.rtf']),
+  excel: new Set(['.xls', '.xlsx', '.xlsm', '.ods']),
+  powerpoint: new Set(['.ppt', '.pptx', '.odp']),
+  markdown: new Set(['.md', '.markdown']),
+  text: new Set(['.txt', '.json', '.js', '.ts', '.css', '.html', '.log', '.xml', '.yml', '.yaml']),
 };
 
 /**

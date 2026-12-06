@@ -12,6 +12,7 @@ const {
   columnRefToIndex,
   indexToColumnRef,
 } = require('../src/viewerUtils');
+const { renderMarkdownToHtml } = require('../src/editorUtils');
 
 function createTempWorkspace() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lfs-test-'));
@@ -33,6 +34,7 @@ async function invokeHandler(reqPath, rootDir, headers = {}, method = 'GET', opt
     url: reqPath,
     method,
     headers: { host: '127.0.0.1:3456', ...headers },
+    body: options.body,
   };
 
   const responseHeaders = {};
@@ -89,6 +91,62 @@ test('Local File Manager server API and HTML generation', async (t) => {
     assert.match(res.body, /renderWordViewer/);
     assert.match(res.body, /renderExcelViewer/);
     assert.match(res.body, /renderPowerPointViewer/);
+    assert.match(res.body, /Windows 11 File Explorer/);
+    assert.match(res.body, /BUILTIN_WALLPAPERS/);
+    assert.match(res.body, /searchUnsplash/);
+    assert.match(res.body, /WIN11_SVG/);
+    assert.match(res.body, /renderMarkdownEditor/);
+    assert.match(res.body, /renderMermaidDiagrams/);
+    assert.match(res.body, /renderOnlyOfficeEditor/);
+    assert.match(res.body, /renderWordEditor/);
+    assert.match(res.body, /renderExcelEditor/);
+    assert.match(res.body, /renderPowerPointEditor/);
+
+    const vm = require('node:vm');
+    const scriptMatch = res.body.match(/<script>([\s\S]*)<\/script>/);
+    assert.ok(scriptMatch, 'Generated HTML should contain client script');
+    new vm.Script(scriptMatch[1]);
+  });
+
+  await t.test('GET /api/unsplash returns Unsplash results and falls back to curated photos', async () => {
+    const mockFetch = async () => ({
+      ok: true,
+      async json() {
+        return {
+          results: [
+            {
+              id: 'u-123',
+              alt_description: 'Blue Waves',
+              user: { name: 'Jane Doe', links: { html: 'https://unsplash.com/@janedoe' } },
+              urls: {
+                small: 'https://images.unsplash.com/photo-test-small',
+                full: 'https://images.unsplash.com/photo-test-full',
+              },
+            },
+          ],
+        };
+      },
+    });
+
+    const okRes = await invokeHandler('/api/unsplash?query=ocean&page=1', rootDir, {}, 'GET', {
+      fetchFn: mockFetch,
+    });
+    assert.equal(okRes.status, 200);
+    const okData = JSON.parse(okRes.body);
+    assert.equal(okData.source, 'unsplash');
+    assert.equal(okData.photos.length, 1);
+    assert.equal(okData.photos[0].id, 'u-123');
+    assert.equal(okData.photos[0].author, 'Jane Doe');
+
+    const fallbackRes = await invokeHandler('/api/unsplash?query=cyberpunk', rootDir, {}, 'GET', {
+      fetchFn: async () => {
+        throw new Error('offline');
+      },
+    });
+    assert.equal(fallbackRes.status, 200);
+    const fallbackData = JSON.parse(fallbackRes.body);
+    assert.equal(fallbackData.source, 'curated');
+    assert.ok(fallbackData.photos.length >= 1);
   });
 
   await t.test('GET /api/download-server returns standalone local-file-server.js bundle', async () => {
@@ -196,5 +254,104 @@ test('Local File Manager server API and HTML generation', async (t) => {
     assert.equal(indexToColumnRef(0), 'A');
     assert.equal(indexToColumnRef(26), 'AA');
     assert.equal(escapeHtml('<script>"x"</script>'), '&lt;script&gt;&quot;x&quot;&lt;/script&gt;');
+  });
+
+  await t.test('PUT /api/file saves edited content directly to disk and blocks traversal', async () => {
+    const saveRes = await invokeHandler(
+      '/api/file?path=docs/readme.md',
+      rootDir,
+      { 'content-type': 'text/markdown; charset=utf-8' },
+      'PUT',
+      { body: '# Updated\n\n```mermaid\nflowchart TD\n  A-->B\n```\n' }
+    );
+    assert.equal(saveRes.status, 200);
+    assert.match(saveRes.headers['access-control-allow-methods'], /PUT/);
+    const savedData = JSON.parse(saveRes.body);
+    assert.equal(savedData.ok, true);
+    assert.equal(
+      fs.readFileSync(path.join(rootDir, 'docs', 'readme.md'), 'utf8'),
+      '# Updated\n\n```mermaid\nflowchart TD\n  A-->B\n```\n'
+    );
+
+    const traversalRes = await invokeHandler(
+      '/api/file?path=../../evil.txt',
+      rootDir,
+      { 'content-type': 'text/plain' },
+      'PUT',
+      { body: 'nope' }
+    );
+    assert.equal(traversalRes.status, 403);
+  });
+
+  await t.test('OnlyOffice config, status, and save callback write updated document to disk', async () => {
+    const statusRes = await invokeHandler('/api/onlyoffice/status?url=http://127.0.0.1:8080', rootDir, {}, 'GET', {
+      fetchFn: async () => ({ ok: true, status: 200 }),
+    });
+    assert.equal(statusRes.status, 200);
+    const statusData = JSON.parse(statusRes.body);
+    assert.equal(statusData.reachable, true);
+
+    const cfgRes = await invokeHandler(
+      '/api/onlyoffice/config',
+      rootDir,
+      { 'content-type': 'application/json' },
+      'POST',
+      {
+        body: JSON.stringify({
+          path: 'notes.docx',
+          onlyofficeUrl: 'http://127.0.0.1:8080',
+          publicServerUrl: 'http://host.docker.internal:3456',
+          jwtSecret: 'test-secret',
+        }),
+      }
+    );
+    assert.equal(cfgRes.status, 200);
+    const cfgData = JSON.parse(cfgRes.body);
+    assert.equal(cfgData.config.documentType, 'word');
+    assert.equal(cfgData.config.document.fileType, 'docx');
+    assert.match(cfgData.config.document.url, /^http:\/\/host\.docker\.internal:3456\/api\/file\?path=notes\.docx$/);
+    assert.match(cfgData.config.editorConfig.callbackUrl, /^http:\/\/host\.docker\.internal:3456\/api\/onlyoffice\/callback\?path=notes\.docx$/);
+    assert.ok(cfgData.config.token);
+
+    const cbRes = await invokeHandler(
+      '/api/onlyoffice/callback?path=notes.docx',
+      rootDir,
+      { 'content-type': 'application/json' },
+      'POST',
+      {
+        body: JSON.stringify({ status: 2, url: 'http://127.0.0.1:8080/cache/updated.docx' }),
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => Buffer.from('updated-docx-bytes'),
+        }),
+      }
+    );
+    assert.equal(cbRes.status, 200);
+    assert.deepEqual(JSON.parse(cbRes.body), { error: 0 });
+    assert.equal(fs.readFileSync(path.join(rootDir, 'notes.docx'), 'utf8'), 'updated-docx-bytes');
+  });
+
+  await t.test('renderMarkdownToHtml renders markdown and mermaid blocks safely', () => {
+    const md = [
+      '# Title',
+      '',
+      'Hello **world** and `code`.',
+      '',
+      '| A | B |',
+      '| --- | --- |',
+      '| 1 | 2 |',
+      '',
+      '```mermaid',
+      'graph TD',
+      '  A-->B',
+      '```',
+    ].join('\n');
+    const html = renderMarkdownToHtml(md);
+    assert.match(html, /<h1>Title<\/h1>/);
+    assert.match(html, /<strong>world<\/strong>/);
+    assert.match(html, /<code>code<\/code>/);
+    assert.match(html, /<table class="md-table">/);
+    assert.match(html, /class="mermaid-render" data-mermaid="graph TD\n  A--&gt;B"/);
   });
 });

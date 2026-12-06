@@ -328,10 +328,52 @@ async function openFolderInVsCode(requestedPath, rootDir, options = {}) {
   return targetPath;
 }
 
+/**
+ * Save a Buffer directly to a file inside rootDir.
+ */
+async function saveFileBuffer(requestedPath, rootDir, buffer) {
+  const targetPath = resolveSafePath(requestedPath, rootDir);
+
+  let existingStat = null;
+  try {
+    existingStat = await fsp.stat(targetPath);
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      const error = new Error(`Cannot access target file: ${err.message}`);
+      error.statusCode = err.code === 'EACCES' ? 403 : 500;
+      throw error;
+    }
+  }
+
+  if (existingStat && existingStat.isDirectory()) {
+    const error = new Error('Target path is a directory, not a file.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  try {
+    await fsp.mkdir(path.dirname(targetPath), { recursive: true });
+    await fsp.writeFile(targetPath, buffer);
+    const stat = await fsp.stat(targetPath);
+    return {
+      ok: true,
+      path: targetPath,
+      relativePath: path.relative(path.resolve(rootDir), targetPath) || '.',
+      size: stat.size,
+      modifiedAt: stat.mtime.toISOString(),
+    };
+  } catch (err) {
+    const error = new Error(`Failed to save file: ${err.message}`);
+    error.statusCode = err.code === 'EACCES' || err.code === 'EROFS' ? 403 : 500;
+    throw error;
+  }
+}
+
 module.exports = {
   getQuickRoots,
   browseDirectory,
   buildBreadcrumbs,
   streamFileResponse,
   openFolderInVsCode,
+  saveFileBuffer,
 };

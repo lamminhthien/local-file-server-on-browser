@@ -11,7 +11,9 @@ function buildSingleFile() {
     { id: './src/config', file: path.join(root, 'src/config.js') },
     { id: './src/security', file: path.join(root, 'src/security.js') },
     { id: './src/filesystem', file: path.join(root, 'src/filesystem.js') },
+    { id: './src/onlyoffice', file: path.join(root, 'src/onlyoffice.js') },
     { id: './src/viewerUtils', file: path.join(root, 'src/viewerUtils.js') },
+    { id: './src/win11Assets', file: path.join(root, 'src/win11Assets.js') },
     { id: './src/htmlGenerator', file: path.join(root, 'src/htmlGenerator.js') },
     { id: './src/router', file: path.join(root, 'src/router.js') },
   ];
