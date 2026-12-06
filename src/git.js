@@ -624,27 +624,217 @@ async function stashAction(
 }
 
 /**
- * Cherry-pick a commit or continue/abort an in-progress cherry-pick.
+ * Count Git conflict marker blocks (<<<<<<<) in a text string.
  */
-async function cherryPick(repoRoot, { sha = '', action = 'pick' } = {}, options = {}) {
+function countConflictMarkers(text) {
+  if (!text) return 0;
+  const matches = text.match(/^<{7}(?:\s|$)/gm);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * Attach structured conflict details to a git error if the repository is now in a conflicted state.
+ */
+async function wrapConflictError(err, repoRoot, operation, options = {}) {
+  try {
+    const status = await getGitStatus(repoRoot, options);
+    const hasConflicts =
+      (status.conflicts && status.conflicts.length > 0) ||
+      Boolean(status.inProgress && (status.inProgress.cherryPick || status.inProgress.rebase || status.inProgress.merge));
+    if (hasConflicts) {
+      err.statusCode = 409;
+      err.hasConflicts = true;
+      err.operation = operation;
+      err.status = status;
+    }
+  } catch {
+    // Keep original error if status inspection fails.
+  }
+  return err;
+}
+
+/**
+ * Cherry-pick one or more commits (optionally switching to targetBranch first),
+ * or continue/skip/abort an in-progress cherry-pick.
+ */
+async function cherryPick(
+  repoRoot,
+  { sha = '', shas = [], targetBranch = '', action = 'pick' } = {},
+  options = {}
+) {
   const env = { ...(options.env || {}), GIT_EDITOR: 'true' };
   if (action === 'continue') {
-    const { stdout } = await runGit(['cherry-pick', '--continue'], repoRoot, { ...options, env });
-    return { ok: true, output: stdout.trim() };
+    try {
+      const { stdout } = await runGit(['cherry-pick', '--continue'], repoRoot, { ...options, env });
+      return { ok: true, output: stdout.trim() };
+    } catch (err) {
+      throw await wrapConflictError(err, repoRoot, 'cherry-pick', options);
+    }
+  }
+  if (action === 'skip') {
+    try {
+      const { stdout } = await runGit(['cherry-pick', '--skip'], repoRoot, { ...options, env });
+      return { ok: true, output: stdout.trim() };
+    } catch (err) {
+      throw await wrapConflictError(err, repoRoot, 'cherry-pick', options);
+    }
   }
   if (action === 'abort') {
     const { stdout } = await runGit(['cherry-pick', '--abort'], repoRoot, options);
     return { ok: true, output: stdout.trim() };
   }
 
-  const cleanSha = String(sha || '').trim();
-  if (!/^[0-9a-fA-F]{4,40}$/.test(cleanSha)) {
+  const rawList = Array.isArray(shas) && shas.length ? shas : [sha];
+  const cleanShas = rawList.map((s) => String(s || '').trim()).filter(Boolean);
+  if (!cleanShas.length || cleanShas.some((s) => !/^[0-9a-fA-F]{4,40}$/.test(s))) {
     const err = new Error('Invalid commit SHA for cherry-pick.');
     err.statusCode = 400;
     throw err;
   }
-  const { stdout } = await runGit(['cherry-pick', cleanSha], repoRoot, options);
-  return { ok: true, output: stdout.trim() };
+
+  const cleanTarget = String(targetBranch || '').trim();
+  let switchedBranch = false;
+  if (cleanTarget) {
+    const status = await getGitStatus(repoRoot, options);
+    if (status.branch !== cleanTarget) {
+      await runGit(['checkout', cleanTarget], repoRoot, options);
+      switchedBranch = true;
+    }
+  }
+
+  try {
+    const { stdout } = await runGit(['cherry-pick', ...cleanShas], repoRoot, { ...options, env });
+    return {
+      ok: true,
+      count: cleanShas.length,
+      targetBranch: cleanTarget || '',
+      switchedBranch,
+      output: stdout.trim(),
+    };
+  } catch (err) {
+    throw await wrapConflictError(err, repoRoot, 'cherry-pick', options);
+  }
+}
+
+/**
+ * Inspect currently conflicted files along with conflict marker counts.
+ */
+async function getConflictFiles(repoRoot, options = {}) {
+  const status = await getGitStatus(repoRoot, options);
+  const ip = status.inProgress || {};
+  const operation = ip.cherryPick
+    ? 'cherry-pick'
+    : ip.rebase
+      ? 'rebase'
+      : ip.merge
+        ? 'merge'
+        : null;
+
+  const files = await Promise.all(
+    (status.conflicts || []).map(async (item) => {
+      let markerCount = 0;
+      let missing = false;
+      let binary = false;
+      try {
+        const resolved = resolveSafePath(item.path, repoRoot);
+        const stat = await fsp.stat(resolved);
+        if (stat.size <= 512 * 1024) {
+          const buf = await fsp.readFile(resolved);
+          if (buf.includes(0)) {
+            binary = true;
+          } else {
+            markerCount = countConflictMarkers(buf.toString('utf8'));
+          }
+        }
+      } catch {
+        missing = true;
+      }
+      return {
+        path: item.path,
+        status: item.status,
+        markerCount,
+        binary,
+        missing,
+      };
+    })
+  );
+
+  return {
+    operation,
+    branch: status.branch,
+    inProgress: ip,
+    conflicts: files,
+  };
+}
+
+/**
+ * Read a conflicted file's raw contents for inline resolution.
+ */
+async function getConflictFileContent(repoRoot, filePath, options = {}) {
+  if (!filePath) {
+    const err = new Error('Missing "file" parameter.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const resolved = resolveSafePath(filePath, repoRoot);
+  const stat = await fsp.stat(resolved);
+  if (stat.size > 1024 * 1024) {
+    const err = new Error('Conflicted file is too large to edit inline (> 1 MB). Please open it in VS Code.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const buf = await fsp.readFile(resolved);
+  if (buf.includes(0)) {
+    const err = new Error('Binary file cannot be edited inline. Use Current/Incoming or open in VS Code.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const content = buf.toString('utf8');
+  return {
+    filePath,
+    content,
+    markerCount: countConflictMarkers(content),
+  };
+}
+
+/**
+ * Resolve a conflicted file using 'ours', 'theirs', edited 'content', or 'mark-resolved'.
+ */
+async function resolveConflictFile(
+  repoRoot,
+  { filePath = '', strategy = 'content', content = '' } = {},
+  options = {}
+) {
+  if (!filePath) {
+    const err = new Error('Missing "filePath" parameter.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const resolved = resolveSafePath(filePath, repoRoot);
+
+  if (strategy === 'ours') {
+    await runGit(['checkout', '--ours', '--', filePath], repoRoot, options);
+    await runGit(['add', '--', filePath], repoRoot, options);
+    return { ok: true, filePath, strategy };
+  }
+  if (strategy === 'theirs') {
+    await runGit(['checkout', '--theirs', '--', filePath], repoRoot, options);
+    await runGit(['add', '--', filePath], repoRoot, options);
+    return { ok: true, filePath, strategy };
+  }
+  if (strategy === 'mark-resolved') {
+    await runGit(['add', '-A', '--', filePath], repoRoot, options);
+    return { ok: true, filePath, strategy };
+  }
+  if (strategy === 'content') {
+    await fsp.writeFile(resolved, String(content), 'utf8');
+    await runGit(['add', '--', filePath], repoRoot, options);
+    return { ok: true, filePath, strategy };
+  }
+
+  const err = new Error('Unsupported conflict resolution strategy.');
+  err.statusCode = 400;
+  throw err;
 }
 
 /**
@@ -690,12 +880,20 @@ async function squashCommits(
 async function rebaseBranch(repoRoot, { targetBranch = '', action = 'start' } = {}, options = {}) {
   const env = { ...(options.env || {}), GIT_EDITOR: 'true' };
   if (action === 'continue') {
-    const { stdout } = await runGit(['rebase', '--continue'], repoRoot, { ...options, env });
-    return { ok: true, output: stdout.trim() };
+    try {
+      const { stdout } = await runGit(['rebase', '--continue'], repoRoot, { ...options, env });
+      return { ok: true, output: stdout.trim() };
+    } catch (err) {
+      throw await wrapConflictError(err, repoRoot, 'rebase', options);
+    }
   }
   if (action === 'skip') {
-    const { stdout } = await runGit(['rebase', '--skip'], repoRoot, options);
-    return { ok: true, output: stdout.trim() };
+    try {
+      const { stdout } = await runGit(['rebase', '--skip'], repoRoot, { ...options, env });
+      return { ok: true, output: stdout.trim() };
+    } catch (err) {
+      throw await wrapConflictError(err, repoRoot, 'rebase', options);
+    }
   }
   if (action === 'abort') {
     const { stdout } = await runGit(['rebase', '--abort'], repoRoot, options);
@@ -708,8 +906,12 @@ async function rebaseBranch(repoRoot, { targetBranch = '', action = 'start' } = 
     err.statusCode = 400;
     throw err;
   }
-  const { stdout } = await runGit(['rebase', cleanTarget], repoRoot, options);
-  return { ok: true, output: stdout.trim() };
+  try {
+    const { stdout } = await runGit(['rebase', cleanTarget], repoRoot, { ...options, env });
+    return { ok: true, output: stdout.trim() };
+  } catch (err) {
+    throw await wrapConflictError(err, repoRoot, 'rebase', options);
+  }
 }
 
 module.exports = {
@@ -733,6 +935,9 @@ module.exports = {
   getStashDiff,
   stashAction,
   cherryPick,
+  getConflictFiles,
+  getConflictFileContent,
+  resolveConflictFile,
   squashCommits,
   rebaseBranch,
 };

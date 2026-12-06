@@ -731,6 +731,184 @@ function renderEditorClientScript() {
       rebuildTable();
     }
 
+    let officeZipPromise;
+    function loadOfficeZip() {
+      if (window.JSZip) return Promise.resolve(window.JSZip);
+      if (!officeZipPromise) {
+        officeZipPromise = new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = buildApiUrl('/api/office/jszip');
+          script.onload = () => window.JSZip ? resolve(window.JSZip) : reject(new Error('JSZip failed to initialize.'));
+          script.onerror = () => reject(new Error('Could not load the local Office library.'));
+          document.head.appendChild(script);
+        }).catch((err) => { officeZipPromise = null; throw err; });
+      }
+      return officeZipPromise;
+    }
+
+    async function renderLocalOfficeEditor(container, arrayBuffer, entry) {
+      container._activeSaveHandler = null;
+      if (!['.docx', '.xlsx', '.pptx'].includes(entry.extension)) {
+        container.innerHTML = '<div class="empty">The local editor supports .docx, .xlsx and .pptx only. Convert this file to one of these formats first.</div>';
+        return;
+      }
+
+      const JSZip = await loadOfficeZip();
+      const zip = await JSZip.loadAsync(arrayBuffer);
+      const xmlNamespace = 'http://www.w3.org/XML/1998/namespace';
+      const wordNamespace = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+      const sheetNamespace = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+      const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+      const parts = [];
+      const changes = new Set();
+      let sharedStrings = [];
+
+      async function readXml(name) {
+        const file = zip.file(name);
+        if (!file) throw new Error('Missing Office document part: ' + name);
+        const xml = parseXmlString(await file.async('string'));
+        if (xml.getElementsByTagName('parsererror').length) throw new Error('Invalid XML in ' + name);
+        return xml;
+      }
+
+      if (entry.extension === '.docx') {
+        parts.push({ name: 'Document', path: 'word/document.xml', xml: await readXml('word/document.xml') });
+      } else {
+        const pattern = entry.extension === '.xlsx'
+          ? /^xl\\/worksheets\\/sheet\\d+\\.xml$/
+          : /^ppt\\/slides\\/slide\\d+\\.xml$/;
+        const paths = Object.keys(zip.files).filter((name) => pattern.test(name)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        for (const name of paths) parts.push({ name: name.split('/').pop(), path: name, xml: await readXml(name) });
+        if (!parts.length) throw new Error('No editable sheets or slides were found.');
+        if (entry.extension === '.xlsx' && zip.file('xl/sharedStrings.xml')) {
+          const strings = await readXml('xl/sharedStrings.xml');
+          sharedStrings = Array.from(strings.getElementsByTagNameNS(sheetNamespace, 'si')).map((si) =>
+            Array.from(si.getElementsByTagNameNS(sheetNamespace, 't')).map((node) => node.textContent).join('')
+          );
+        }
+      }
+
+      const shell = document.createElement('div');
+      shell.className = 'editor-shell';
+      const toolbar = document.createElement('div');
+      toolbar.className = 'editor-toolbar';
+      toolbar.innerHTML = '<span>Basic text and existing cells only. Formatting and layout are not editable; formulas are read-only and recalculate in a spreadsheet app. Downloads a copy; signatures may become invalid.</span>' +
+        '<button type="button" class="editor-btn save-btn">Download edited copy</button>';
+      const content = document.createElement('div');
+      content.className = 'onlyoffice-setup';
+      const list = document.createElement('div');
+      list.className = 'onlyoffice-card';
+      content.appendChild(list);
+      shell.appendChild(toolbar);
+      shell.appendChild(content);
+      container.innerHTML = '';
+      container.appendChild(shell);
+
+      function addInput(label, value, onChange, readOnly = false) {
+        const wrapper = document.createElement('label');
+        wrapper.className = 'onlyoffice-field';
+        const caption = document.createElement('span');
+        caption.textContent = label;
+        const input = document.createElement('textarea');
+        input.className = 'pptx-editor-textarea';
+        input.style.minHeight = '44px';
+        input.value = value;
+        input.readOnly = readOnly;
+        input.addEventListener('input', () => onChange(input.value));
+        wrapper.appendChild(caption);
+        wrapper.appendChild(input);
+        list.appendChild(wrapper);
+      }
+
+      for (const part of parts) {
+        const heading = document.createElement('strong');
+        heading.textContent = part.name;
+        list.appendChild(heading);
+        if (entry.extension !== '.xlsx') {
+          const ns = entry.extension === '.docx' ? wordNamespace : drawingNamespace;
+          const nodes = Array.from(part.xml.getElementsByTagNameNS(ns, 't'));
+          nodes.forEach((node, index) => addInput('Text run ' + (index + 1), node.textContent, (value) => {
+            node.textContent = value;
+            node.setAttributeNS(xmlNamespace, 'xml:space', 'preserve');
+            changes.add(part);
+          }));
+        } else {
+          const cells = Array.from(part.xml.getElementsByTagNameNS(sheetNamespace, 'c'));
+          cells.forEach((cell) => {
+            const type = cell.getAttribute('t') || '';
+            const formula = cell.getElementsByTagNameNS(sheetNamespace, 'f')[0];
+            const valueNode = cell.getElementsByTagNameNS(sheetNamespace, 'v')[0];
+            let value = valueNode ? valueNode.textContent : '';
+            if (type === 's') value = sharedStrings[Number(value)] || '';
+            if (type === 'inlineStr') {
+              value = Array.from(cell.getElementsByTagNameNS(sheetNamespace, 't')).map((node) => node.textContent).join('');
+            }
+            const readOnly = Boolean(formula) || !['', 'n', 's', 'inlineStr', 'str'].includes(type);
+            addInput((cell.getAttribute('r') || 'Cell') + (readOnly ? ' (read-only)' : ''), value, (next) => {
+              const children = Array.from(cell.childNodes);
+              children.forEach((node) => {
+                if (node.nodeType === 1 && node.namespaceURI === sheetNamespace && ['v', 'is'].includes(node.localName)) cell.removeChild(node);
+              });
+              const extension = Array.from(cell.childNodes).find((node) => node.nodeType === 1 && node.namespaceURI === sheetNamespace && node.localName === 'extLst') || null;
+              if ((type === '' || type === 'n') && /^-?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?$/.test(next.trim())) {
+                cell.removeAttribute('t');
+                const v = part.xml.createElementNS(sheetNamespace, 'v');
+                v.textContent = next.trim();
+                cell.insertBefore(v, extension);
+              } else {
+                cell.setAttribute('t', 'inlineStr');
+                const inline = part.xml.createElementNS(sheetNamespace, 'is');
+                const text = part.xml.createElementNS(sheetNamespace, 't');
+                text.setAttributeNS(xmlNamespace, 'xml:space', 'preserve');
+                text.textContent = next;
+                inline.appendChild(text);
+                cell.insertBefore(inline, extension);
+              }
+              changes.add(part);
+            }, readOnly);
+          });
+        }
+      }
+
+      async function downloadCopy() {
+        const button = toolbar.querySelector('.save-btn');
+        button.disabled = true;
+        try {
+          for (const part of changes) zip.file(part.path, new XMLSerializer().serializeToString(part.xml));
+          if (entry.extension === '.xlsx' && changes.size && zip.file('xl/workbook.xml')) {
+            const workbook = await readXml('xl/workbook.xml');
+            let calc = workbook.getElementsByTagNameNS(sheetNamespace, 'calcPr')[0];
+            if (!calc) {
+              calc = workbook.createElementNS(sheetNamespace, 'calcPr');
+              const following = Array.from(workbook.documentElement.childNodes).find((node) =>
+                node.nodeType === 1 && node.namespaceURI === sheetNamespace && ['oleSize', 'customWorkbookViews', 'pivotCaches', 'smartTagPr', 'smartTagTypes', 'webPublishing', 'fileRecoveryPr', 'webPublishObjects', 'extLst'].includes(node.localName)
+              ) || null;
+              workbook.documentElement.insertBefore(calc, following);
+            }
+            calc.setAttribute('fullCalcOnLoad', '1');
+            calc.setAttribute('forceFullCalc', '1');
+            zip.file('xl/workbook.xml', new XMLSerializer().serializeToString(workbook));
+          }
+          const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = entry.name.slice(0, -entry.extension.length) + ' (edited)' + entry.extension;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+          showToast('Downloaded an edited copy; the original is unchanged.');
+        } catch (err) {
+          showToast('Download failed: ' + err.message);
+        } finally {
+          button.disabled = false;
+        }
+      }
+      toolbar.querySelector('.save-btn').onclick = downloadCopy;
+      container._activeSaveHandler = downloadCopy;
+    }
+
     async function renderWordEditor(container, arrayBuffer, entry, downloadUrl) {
       if (entry.extension === '.doc') {
         renderUnsupportedOfficeNotice(

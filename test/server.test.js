@@ -108,6 +108,13 @@ test('Local File Manager server API and HTML generation', async (t) => {
     new vm.Script(scriptMatch[1]);
   });
 
+  await t.test('GET /api/office/jszip serves the local Office library', async () => {
+    const res = await invokeHandler('/api/office/jszip', rootDir);
+    assert.equal(res.status, 200);
+    assert.match(res.headers['content-type'], /javascript/);
+    assert.match(res.body, /JSZip/);
+  });
+
   await t.test('GET /api/unsplash returns Unsplash results and falls back to curated photos', async () => {
     const mockFetch = async () => ({
       ok: true,
@@ -233,6 +240,46 @@ test('Local File Manager server API and HTML generation', async (t) => {
     const traversalRes = await invokeHandler('/api/open-vscode?path=../../etc', rootDir, {}, 'POST', {
       launchVsCode: mockLauncher,
     });
+    assert.equal(traversalRes.status, 403);
+  });
+
+  await t.test('POST /api/open-editor opens folder in custom external editor and validates inputs', async () => {
+    const launched = [];
+    const customEditor = '/Applications/VSRustium.app/Contents/Resources/app/bin/code';
+    const okRes = await invokeHandler(
+      `/api/open-editor?path=docs&editor=${encodeURIComponent(customEditor)}`,
+      rootDir,
+      {},
+      'POST',
+      {
+        launchEditor: async (targetPath, editor) => {
+          launched.push({ targetPath, editor });
+          return editor;
+        },
+      }
+    );
+    assert.equal(okRes.status, 200);
+    const okData = JSON.parse(okRes.body);
+    assert.equal(okData.ok, true);
+    assert.equal(okData.path, path.join(rootDir, 'docs'));
+    assert.equal(okData.editor, customEditor);
+    assert.deepEqual(launched, [{ targetPath: path.join(rootDir, 'docs'), editor: customEditor }]);
+
+    const missingEditorRes = await invokeHandler(
+      `/api/open-editor?path=docs&editor=${encodeURIComponent('/nonexistent/editor/bin/code')}`,
+      rootDir,
+      {},
+      'POST'
+    );
+    assert.equal(missingEditorRes.status, 404);
+
+    const traversalRes = await invokeHandler(
+      `/api/open-editor?path=../../etc&editor=${encodeURIComponent(customEditor)}`,
+      rootDir,
+      {},
+      'POST',
+      { launchEditor: async () => customEditor }
+    );
     assert.equal(traversalRes.status, 403);
   });
 
@@ -528,5 +575,109 @@ test('Local File Manager server API and HTML generation', async (t) => {
       body: JSON.stringify({ targetBranch: 'main' }),
     });
     assert.equal(rebaseRes.status, 200);
+
+    // 9. Multi-commit cherry-pick onto a target branch
+    await invokeHandler('/api/git/branch/create?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ name: 'feature/multi', startPoint: 'main', checkout: true }),
+    });
+    fs.writeFileSync(path.join(repoDir, 'm1.txt'), 'first\n');
+    await invokeHandler('/api/git/commit?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ message: 'feat: m1', stageAll: true, skipHusky: true }),
+    });
+    fs.writeFileSync(path.join(repoDir, 'm2.txt'), 'second\n');
+    await invokeHandler('/api/git/commit?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ message: 'feat: m2', stageAll: true, skipHusky: true }),
+    });
+    const multiCommits = JSON.parse((await invokeHandler('/api/git/commits?path=git-repo&branch=feature%2Fmulti', rootDir)).body).commits;
+    const shaM2 = multiCommits[0].sha;
+    const shaM1 = multiCommits[1].sha;
+
+    const multiCpRes = await invokeHandler('/api/git/cherry-pick?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ shas: [shaM1, shaM2], targetBranch: 'main' }),
+    });
+    assert.equal(multiCpRes.status, 200);
+    const multiCpData = JSON.parse(multiCpRes.body);
+    assert.equal(multiCpData.count, 2);
+    assert.equal(multiCpData.targetBranch, 'main');
+    assert.equal(fs.readFileSync(path.join(repoDir, 'm1.txt'), 'utf8'), 'first\n');
+    assert.equal(fs.readFileSync(path.join(repoDir, 'm2.txt'), 'utf8'), 'second\n');
+
+    // 10. Cherry-pick conflict detection, conflict inspection, inline resolve, and continue
+    await invokeHandler('/api/git/branch/create?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ name: 'feature/conflict', startPoint: 'main', checkout: true }),
+    });
+    fs.writeFileSync(path.join(repoDir, 'conflict.txt'), 'incoming version\n');
+    await invokeHandler('/api/git/commit?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ message: 'feat: incoming conflict', stageAll: true, skipHusky: true }),
+    });
+    const conflictCommitSha = JSON.parse((await invokeHandler('/api/git/commits?path=git-repo&branch=feature%2Fconflict', rootDir)).body).commits[0].sha;
+
+    await invokeHandler('/api/git/branch/switch?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ name: 'main' }),
+    });
+    fs.writeFileSync(path.join(repoDir, 'conflict.txt'), 'current version\n');
+    await invokeHandler('/api/git/commit?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ message: 'feat: current conflict', stageAll: true, skipHusky: true }),
+    });
+
+    const conflictCpRes = await invokeHandler('/api/git/cherry-pick?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ shas: [conflictCommitSha], targetBranch: 'main' }),
+    });
+    assert.equal(conflictCpRes.status, 409);
+    const conflictCpPayload = JSON.parse(conflictCpRes.body);
+    assert.equal(conflictCpPayload.hasConflicts, true);
+    assert.equal(conflictCpPayload.operation, 'cherry-pick');
+
+    const conflictsListRes = await invokeHandler('/api/git/conflicts?path=git-repo', rootDir);
+    assert.equal(conflictsListRes.status, 200);
+    const conflictsList = JSON.parse(conflictsListRes.body);
+    assert.equal(conflictsList.operation, 'cherry-pick');
+    assert.equal(conflictsList.conflicts.length, 1);
+    assert.equal(conflictsList.conflicts[0].path, 'conflict.txt');
+    assert.ok(conflictsList.conflicts[0].markerCount >= 1);
+
+    const conflictFileRes = await invokeHandler('/api/git/conflict-file?path=git-repo&file=conflict.txt', rootDir);
+    assert.equal(conflictFileRes.status, 200);
+    const conflictFileData = JSON.parse(conflictFileRes.body);
+    assert.match(conflictFileData.content, /<{7}/);
+    assert.match(conflictFileData.content, /current version/);
+    assert.match(conflictFileData.content, /incoming version/);
+
+    const resolveRes = await invokeHandler('/api/git/conflict-resolve?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ filePath: 'conflict.txt', strategy: 'content', content: 'merged both versions\n' }),
+    });
+    assert.equal(resolveRes.status, 200);
+
+    const afterResolve = JSON.parse((await invokeHandler('/api/git/conflicts?path=git-repo', rootDir)).body);
+    assert.equal(afterResolve.conflicts.length, 0);
+
+    const continueRes = await invokeHandler('/api/git/cherry-pick?path=git-repo', rootDir, { 'content-type': 'application/json' }, 'POST', {
+      body: JSON.stringify({ action: 'continue' }),
+    });
+    assert.equal(continueRes.status, 200);
+    assert.equal(fs.readFileSync(path.join(repoDir, 'conflict.txt'), 'utf8'), 'merged both versions\n');
+  });
+
+  test('Client script has valid syntax and persists window session state across reloads', () => {
+    const { generateHtml, renderClientScript } = require('../src/htmlGenerator');
+    const html = generateHtml();
+    assert.match(html, /id="gitCherryPickModal"/);
+    assert.match(html, /id="gitConflictModal"/);
+    assert.match(html, /id="gitCommitSelectionBar"/);
+    assert.match(html, /id="openCurrentEditorBtn"/);
+    assert.match(html, /id="externalEditorInput"/);
+    assert.match(html, /id="gitOpenEditorBtn"/);
+
+    const script = renderClientScript();
+    assert.doesNotThrow(() => new Function(script));
+    assert.match(script, /function getExternalEditorLabel/);
+    assert.match(script, /async function openInExternalEditor/);
+    assert.match(script, /lfs_window_session_v1/);
+    assert.match(script, /function saveSessionState/);
+    assert.match(script, /function loadSessionState/);
+    assert.match(script, /async function bootApp/);
+    assert.match(script, /function openCherryPickModal/);
+    assert.match(script, /function openConflictModal/);
+    assert.match(script, /function handleCommitRowClick/);
   });
 });

@@ -4,6 +4,7 @@ const { IS_VERCEL, ROOT_DIR } = require('./config');
 const {
   browseDirectory,
   getQuickRoots,
+  openFolderInEditor,
   openFolderInTerminal,
   openFolderInVsCode,
   saveFileBuffer,
@@ -18,6 +19,8 @@ const {
   getBranches,
   getCommitDiff,
   getCommits,
+  getConflictFileContent,
+  getConflictFiles,
   getGitCredentialsStatus,
   getGitDiff,
   getGitStatus,
@@ -25,6 +28,7 @@ const {
   listStashes,
   pushOrPublish,
   rebaseBranch,
+  resolveConflictFile,
   resolveGitRepoRoot,
   squashCommits,
   stageFiles,
@@ -216,6 +220,9 @@ async function handleGitRoute(req, res, parsedUrl, rootDir, options) {
     '/api/git/stashes': (repoRoot) => listStashes(repoRoot, gitOptions),
     '/api/git/stash-diff': (repoRoot) =>
       getStashDiff(repoRoot, parsedUrl.searchParams.get('ref') || 'stash@{0}', gitOptions),
+    '/api/git/conflicts': (repoRoot) => getConflictFiles(repoRoot, gitOptions),
+    '/api/git/conflict-file': (repoRoot) =>
+      getConflictFileContent(repoRoot, parsedUrl.searchParams.get('file') || '', gitOptions),
   };
 
   const postHandlers = {
@@ -229,6 +236,7 @@ async function handleGitRoute(req, res, parsedUrl, rootDir, options) {
     '/api/git/branch/switch': (repoRoot, body) => switchBranch(repoRoot, body.name, gitOptions),
     '/api/git/stash': (repoRoot, body) => stashAction(repoRoot, body, gitOptions),
     '/api/git/cherry-pick': (repoRoot, body) => cherryPick(repoRoot, body, gitOptions),
+    '/api/git/conflict-resolve': (repoRoot, body) => resolveConflictFile(repoRoot, body, gitOptions),
     '/api/git/squash': (repoRoot, body) => squashCommits(repoRoot, body, gitOptions),
     '/api/git/rebase': (repoRoot, body) => rebaseBranch(repoRoot, body, gitOptions),
   };
@@ -244,7 +252,13 @@ async function handleGitRoute(req, res, parsedUrl, rootDir, options) {
     sendJson(res, 200, payload);
   } catch (err) {
     const status = err.statusCode || 500;
-    sendJson(res, status, { error: err.message || 'Git operation failed' });
+    const errorPayload = { error: err.message || 'Git operation failed' };
+    if (err.hasConflicts) {
+      errorPayload.hasConflicts = true;
+      errorPayload.operation = err.operation || null;
+      errorPayload.status = err.status || null;
+    }
+    sendJson(res, status, errorPayload);
   }
   return true;
 }
@@ -278,11 +292,12 @@ async function handleRequest(req, res, options = {}) {
     return;
   }
 
-  if (req.method === 'POST' && pathname === '/api/open-vscode') {
+  if (req.method === 'POST' && (pathname === '/api/open-vscode' || pathname === '/api/open-editor')) {
     try {
       const reqPath = parsedUrl.searchParams.get('path') || '';
-      const openedPath = await openFolderInVsCode(reqPath, rootDir, options);
-      sendJson(res, 200, { ok: true, path: openedPath });
+      const editor = parsedUrl.searchParams.get('editor') || '';
+      const opened = await openFolderInEditor(reqPath, rootDir, { ...options, editor });
+      sendJson(res, 200, { ok: true, path: opened.path, editor: opened.editor });
     } catch (err) {
       const status = err.statusCode || 500;
       sendJson(res, status, { error: err.message || 'Internal server error' });

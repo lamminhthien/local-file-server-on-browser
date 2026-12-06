@@ -300,6 +300,38 @@ function spawnDetached(command, args) {
 }
 
 /**
+ * Resolve and validate an external editor command or executable path.
+ */
+function resolveEditorCommand(editor) {
+  const raw = typeof editor === 'string' ? editor.trim() : '';
+  if (!raw) return '';
+  if (raw.includes('\0')) {
+    const error = new Error('Invalid external editor path.');
+    error.statusCode = 400;
+    throw error;
+  }
+  if (raw === '~') return os.homedir();
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) {
+    return path.join(os.homedir(), raw.slice(2));
+  }
+  return raw;
+}
+
+/**
+ * Return true if the command string looks like a filesystem path rather than a bare binary name.
+ */
+function isPathLikeCommand(cmd) {
+  return (
+    path.isAbsolute(cmd) ||
+    cmd.startsWith('./') ||
+    cmd.startsWith('../') ||
+    cmd.includes('/') ||
+    cmd.includes('\\') ||
+    (process.platform === 'win32' && /^[a-zA-Z]:/.test(cmd))
+  );
+}
+
+/**
  * Launch Visual Studio Code for the given folder path.
  */
 async function launchVsCode(targetPath) {
@@ -321,6 +353,51 @@ async function launchVsCode(targetPath) {
     if (err.code === 'ENOENT') {
       const error = new Error('Visual Studio Code CLI ("code") was not found in PATH.');
       error.statusCode = 500;
+      throw error;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Launch VS Code or a custom external editor (CLI binary, .app bundle, or command) for targetPath.
+ */
+async function launchEditor(targetPath, editor = '') {
+  const cmd = resolveEditorCommand(editor);
+  if (!cmd || cmd.toLowerCase() === 'vscode' || cmd.toLowerCase() === 'code') {
+    await launchVsCode(targetPath);
+    return 'vscode';
+  }
+
+  if (process.platform === 'darwin' && cmd.toLowerCase().endsWith('.app')) {
+    const appTarget = isPathLikeCommand(cmd) ? path.resolve(cmd) : cmd;
+    if (isPathLikeCommand(cmd) && !fs.existsSync(appTarget)) {
+      const error = new Error(`External editor not found: ${appTarget}`);
+      error.statusCode = 404;
+      throw error;
+    }
+    await spawnDetached('open', ['-a', appTarget, targetPath]);
+    return appTarget;
+  }
+
+  if (isPathLikeCommand(cmd)) {
+    const resolvedPath = path.resolve(cmd);
+    if (!fs.existsSync(resolvedPath)) {
+      const error = new Error(`External editor not found: ${resolvedPath}`);
+      error.statusCode = 404;
+      throw error;
+    }
+    await spawnDetached(resolvedPath, [targetPath]);
+    return resolvedPath;
+  }
+
+  try {
+    await spawnDetached(cmd, [targetPath]);
+    return cmd;
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      const error = new Error(`External editor "${cmd}" was not found in PATH.`);
+      error.statusCode = 404;
       throw error;
     }
     throw err;
@@ -425,11 +502,11 @@ async function openFolderInTerminal(requestedPath, rootDir, options = {}) {
 }
 
 /**
- * Validate a folder inside rootDir and open it in Visual Studio Code.
+ * Validate a folder inside rootDir and open it in VS Code or a configured external editor.
  */
-async function openFolderInVsCode(requestedPath, rootDir, options = {}) {
+async function openFolderInEditor(requestedPath, rootDir, options = {}) {
   if (IS_VERCEL) {
-    const error = new Error('Opening Visual Studio Code is only supported on a local server.');
+    const error = new Error('Opening an external editor is only supported on a local server.');
     error.statusCode = 400;
     throw error;
   }
@@ -451,9 +528,26 @@ async function openFolderInVsCode(requestedPath, rootDir, options = {}) {
     throw error;
   }
 
-  const launcher = options.launchVsCode || launchVsCode;
-  await launcher(targetPath);
-  return targetPath;
+  const editor = options.editor ? String(options.editor).trim() : '';
+  if (options.launchEditor) {
+    const launched = await options.launchEditor(targetPath, editor);
+    return { path: targetPath, editor: launched || editor || 'vscode' };
+  }
+  if ((!editor || editor.toLowerCase() === 'vscode' || editor.toLowerCase() === 'code') && options.launchVsCode) {
+    await options.launchVsCode(targetPath);
+    return { path: targetPath, editor: 'vscode' };
+  }
+
+  const launched = await launchEditor(targetPath, editor);
+  return { path: targetPath, editor: launched };
+}
+
+/**
+ * Validate a folder inside rootDir and open it in Visual Studio Code.
+ */
+async function openFolderInVsCode(requestedPath, rootDir, options = {}) {
+  const opened = await openFolderInEditor(requestedPath, rootDir, options);
+  return opened.path;
 }
 
 /**
@@ -502,6 +596,7 @@ module.exports = {
   browseDirectory,
   buildBreadcrumbs,
   streamFileResponse,
+  openFolderInEditor,
   openFolderInVsCode,
   openFolderInTerminal,
   saveFileBuffer,

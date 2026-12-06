@@ -1014,6 +1014,7 @@ function renderBody() {
             <div class="cmd-divider"></div>
             <button id="copyCurrentPathBtn" class="cmd-bar-flat" title="Copy current folder path">📋 Copy Folder Path</button>
             <button id="openCurrentVsCodeBtn" class="cmd-bar-flat" title="Open current folder in Visual Studio Code">💻 Open in VS Code</button>
+            <button id="openCurrentEditorBtn" class="cmd-bar-flat" title="Configure and open current folder in an external editor">🛠️ External Editor</button>
             <button id="openCurrentGhosttyBtn" class="cmd-bar-flat" title="Open current folder in Ghostty">👻 Ghostty</button>
             <button id="openCurrentTerminalBtn" class="cmd-bar-flat" title="Open current folder in Terminal">🖥️ Terminal</button>
             <button id="openCurrentGitBtn" class="cmd-bar-flat" title="Open Git Studio for this repository" style="display:none;color:#34d399">🌿 Git Studio</button>
@@ -1196,6 +1197,16 @@ function renderBody() {
             <input id="apiBaseInput" class="server-input" type="text" placeholder="http://127.0.0.1:3456" />
             <button id="connectBtn" class="primary">Connect</button>
           </div>
+          <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:2px;display:flex;flex-direction:column;gap:8px">
+            <label for="externalEditorInput" style="font-size:12px;color:var(--muted)">External Editor (CLI path, .app, or command):</label>
+            <div style="display:flex;gap:8px">
+              <input id="externalEditorInput" class="server-input" type="text" placeholder="/Applications/VSRustium.app/Contents/Resources/app/bin/code" />
+              <button id="saveExternalEditorBtn" class="primary">Save</button>
+            </div>
+            <div style="font-size:11px;color:var(--muted)">
+              Examples: <code>/Applications/VSRustium.app/Contents/Resources/app/bin/code</code>, <code>/Applications/Cursor.app</code>, <code>zed</code>
+            </div>
+          </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px">
             <button id="downloadServerBtn" class="primary" title="Download standalone local-file-server.js to run the Local API on your machine">⬇ Download Local Server</button>
           </div>
@@ -1219,6 +1230,7 @@ function renderClientScript() {
 
     const state = {
       apiBase: localStorage.getItem('lfs_api_base') || window.location.origin,
+      externalEditor: localStorage.getItem('lfs_external_editor') || '',
       currentPath: '',
       currentRelativePath: '',
       parentPath: null,
@@ -1236,7 +1248,67 @@ function renderClientScript() {
       wallpaperUrl: localStorage.getItem('lfs_wallpaper_url') || BUILTIN_WALLPAPERS[0].url,
       unsplashPhotos: [],
       windowState: 'normal', // normal | maximized | minimized | closed
+      windowBounds: null,
+      activePreview: null,
     };
+
+    const SESSION_STORAGE_KEY = 'lfs_window_session_v1';
+    let isRestoringSession = false;
+
+    function saveSessionState() {
+      if (isRestoringSession) return;
+      try {
+        const payload = {
+          windowState: state.windowState,
+          windowBounds: state.windowBounds,
+          tabs: state.tabs.map((t) => ({
+            id: t.id,
+            type: t.type === 'git' ? 'git' : 'folder',
+            path: t.path || '',
+            title: t.title || '',
+            history: Array.isArray(t.history) && t.history.length ? t.history.slice(-30) : [t.path || ''],
+            historyIndex: typeof t.historyIndex === 'number' ? t.historyIndex : 0,
+          })),
+          activeTabId: state.activeTabId,
+          viewMode: state.viewMode,
+          showHidden: state.showHidden,
+          sortBy: state.sortBy,
+          search: state.search,
+          gitActiveTab: typeof gitState !== 'undefined' ? gitState.activeTab : 'changes',
+          preview: el.previewModal.classList.contains('open') && state.activePreview
+            ? { ...state.activePreview }
+            : null,
+          wallpaperModalOpen: el.wallpaperModal.classList.contains('open'),
+          serverModalOpen: el.serverModal.classList.contains('open'),
+          unsplashQuery: el.unsplashQueryInput ? el.unsplashQueryInput.value : '',
+        };
+        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload));
+      } catch {
+        // Ignore storage quota or serialization errors
+      }
+    }
+
+    function loadSessionState() {
+      try {
+        const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+
+    function applyWindowBounds(bounds) {
+      if (!bounds || typeof bounds.left !== 'number' || typeof bounds.top !== 'number') return;
+      const maxLeft = Math.max(0, window.innerWidth - 200);
+      const maxTop = Math.max(0, window.innerHeight - 120);
+      const left = Math.min(Math.max(0, bounds.left), maxLeft);
+      const top = Math.min(Math.max(0, bounds.top), maxTop);
+      state.windowBounds = { left, top };
+      el.explorerWindow.style.left = left + 'px';
+      el.explorerWindow.style.top = top + 'px';
+    }
 
     const el = {
       desktopScreen: document.getElementById('desktopScreen'),
@@ -1262,6 +1334,7 @@ function renderClientScript() {
       itemCountText: document.getElementById('itemCountText'),
       currentPathText: document.getElementById('currentPathText'),
       openCurrentVsCodeBtn: document.getElementById('openCurrentVsCodeBtn'),
+      openCurrentEditorBtn: document.getElementById('openCurrentEditorBtn'),
       openCurrentGhosttyBtn: document.getElementById('openCurrentGhosttyBtn'),
       openCurrentTerminalBtn: document.getElementById('openCurrentTerminalBtn'),
       openCurrentGitBtn: document.getElementById('openCurrentGitBtn'),
@@ -1273,6 +1346,8 @@ function renderClientScript() {
       statusPill: document.getElementById('statusPill'),
       apiBaseInput: document.getElementById('apiBaseInput'),
       connectBtn: document.getElementById('connectBtn'),
+      externalEditorInput: document.getElementById('externalEditorInput'),
+      saveExternalEditorBtn: document.getElementById('saveExternalEditorBtn'),
       downloadServerBtn: document.getElementById('downloadServerBtn'),
       copyRunCmdBtn: document.getElementById('copyRunCmdBtn'),
       previewModal: document.getElementById('previewModal'),
@@ -1410,6 +1485,7 @@ function renderClientScript() {
       } else {
         el.tbExplorerBtn.classList.add('active');
       }
+      saveSessionState();
     }
 
     function normalizeBase(url) {
@@ -1436,6 +1512,52 @@ function renderClientScript() {
       return res.json();
     }
 
+    function getExternalEditorLabel(editorPath) {
+      const raw = String(editorPath || '').trim();
+      if (!raw) return 'External Editor';
+      const normalized = raw.split(String.fromCharCode(92)).join('/');
+      const parts = normalized.split('/').filter(Boolean);
+      const appPart = parts.find((p) => p.toLowerCase().endsWith('.app'));
+      if (appPart) return appPart.slice(0, -4);
+      const last = parts[parts.length - 1] || raw;
+      return last.replace(/\.(exe|cmd|bat|sh)$/i, '');
+    }
+
+    function updateExternalEditorUi() {
+      const configured = Boolean(state.externalEditor);
+      const label = getExternalEditorLabel(state.externalEditor);
+      if (el.externalEditorInput) {
+        el.externalEditorInput.value = state.externalEditor || '';
+      }
+      if (el.openCurrentEditorBtn) {
+        el.openCurrentEditorBtn.textContent = configured ? '🛠️ ' + label : '🛠️ External Editor';
+        el.openCurrentEditorBtn.title = configured
+          ? 'Open current folder in ' + state.externalEditor
+          : 'Configure and open current folder in an external editor';
+      }
+      const gitEditorBtn = document.getElementById('gitOpenEditorBtn');
+      if (gitEditorBtn) {
+        gitEditorBtn.textContent = configured ? '🛠️ ' + label : '🛠️ Editor';
+        gitEditorBtn.title = configured
+          ? 'Open repo in ' + state.externalEditor
+          : 'Configure external editor in Local API settings';
+      }
+    }
+
+    function saveExternalEditorSetting(value) {
+      const cleaned = String(value || '').trim();
+      state.externalEditor = cleaned;
+      if (cleaned) {
+        localStorage.setItem('lfs_external_editor', cleaned);
+      } else {
+        localStorage.removeItem('lfs_external_editor');
+      }
+      updateExternalEditorUi();
+      if (state.entries && state.entries.length) {
+        renderEntries();
+      }
+    }
+
     async function openInVsCode(relativePath, label) {
       try {
         const res = await fetch(buildApiUrl('/api/open-vscode', { path: relativePath || '' }), {
@@ -1446,6 +1568,27 @@ function renderClientScript() {
           throw new Error(data.error || res.statusText || 'Failed to open VS Code');
         }
         showToast('Opening in VS Code: ' + (label || data.path));
+      } catch (err) {
+        showToast('Error: ' + err.message);
+      }
+    }
+
+    async function openInExternalEditor(relativePath, label) {
+      if (!state.externalEditor) {
+        openServerSettings();
+        setTimeout(() => { if (el.externalEditorInput) el.externalEditorInput.focus(); }, 50);
+        showToast('Set an external editor path first (e.g. /Applications/VSRustium.app/Contents/Resources/app/bin/code)');
+        return;
+      }
+      try {
+        const res = await fetch(buildApiUrl('/api/open-editor', { path: relativePath || '', editor: state.externalEditor }), {
+          method: 'POST',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || res.statusText || 'Failed to open external editor');
+        }
+        showToast('Opening in ' + getExternalEditorLabel(state.externalEditor) + ': ' + (label || data.path));
       } catch (err) {
         showToast('Error: ' + err.message);
       }
@@ -1524,6 +1667,7 @@ function renderClientScript() {
       } else {
         renderTabs();
       }
+      saveSessionState();
       return tab;
     }
 
@@ -1548,6 +1692,7 @@ function renderClientScript() {
       renderTabs();
       syncExplorerTabView(tab);
       loadGitStudio(cleanPath);
+      saveSessionState();
       return tab;
     }
 
@@ -1562,6 +1707,7 @@ function renderClientScript() {
       } else {
         browse(tab.path, { recordHistory: false });
       }
+      saveSessionState();
     }
 
     function closeTab(tabId) {
@@ -1583,6 +1729,7 @@ function renderClientScript() {
         }
       }
       renderTabs();
+      saveSessionState();
     }
 
     function renderTabs() {
@@ -1630,6 +1777,7 @@ function renderClientScript() {
 
     async function checkHealthAndLoad() {
       el.apiBaseInput.value = state.apiBase;
+      updateExternalEditorUi();
       try {
         const health = await apiFetch('/api/health');
         el.statusPill.textContent = health.isVercel ? 'Cloud (Vercel)' : 'Local Connected';
@@ -1639,12 +1787,19 @@ function renderClientScript() {
           createTab('', true);
         } else {
           const active = getActiveTab();
-          await browse(active ? active.path : '', { recordHistory: false });
+          syncExplorerTabView(active);
+          if (active && active.type === 'git') {
+            await loadGitStudio(active.path);
+          } else {
+            await browse(active ? active.path : '', { recordHistory: false });
+          }
         }
+        return true;
       } catch (err) {
         el.statusPill.textContent = 'Offline';
         el.statusPill.classList.add('offline');
         el.contentArea.innerHTML = '<div class="empty">Cannot connect to Local API: ' + escapeHtml(err.message) + '</div>';
+        return false;
       }
     }
 
@@ -1722,6 +1877,7 @@ function renderClientScript() {
         renderRoots();
         renderBreadcrumbs(data.breadcrumbs);
         renderEntries();
+        saveSessionState();
       } catch (err) {
         showToast('Error: ' + err.message);
       }
@@ -1824,6 +1980,14 @@ function renderClientScript() {
           vsCodeBtn.onclick = (e) => { e.stopPropagation(); openInVsCode(entry.relativePath, entry.name); };
           actions.appendChild(vsCodeBtn);
 
+          if (state.externalEditor) {
+            const editorBtn = document.createElement('button');
+            editorBtn.textContent = '🛠️ ' + getExternalEditorLabel(state.externalEditor);
+            editorBtn.title = 'Open folder in ' + state.externalEditor;
+            editorBtn.onclick = (e) => { e.stopPropagation(); openInExternalEditor(entry.relativePath, entry.name); };
+            actions.appendChild(editorBtn);
+          }
+
           const termBtn = document.createElement('button');
           termBtn.textContent = '🖥️ Terminal';
           termBtn.title = 'Open folder in Ghostty / Terminal';
@@ -1880,6 +2044,14 @@ function renderClientScript() {
           vsCodeBtn.onclick = (e) => { e.stopPropagation(); openInVsCode(entry.relativePath, entry.name); };
           cardActions.appendChild(vsCodeBtn);
 
+          if (state.externalEditor) {
+            const editorBtn = document.createElement('button');
+            editorBtn.textContent = '🛠️ ' + getExternalEditorLabel(state.externalEditor);
+            editorBtn.title = 'Open folder in ' + state.externalEditor;
+            editorBtn.onclick = (e) => { e.stopPropagation(); openInExternalEditor(entry.relativePath, entry.name); };
+            cardActions.appendChild(editorBtn);
+          }
+
           const termBtn = document.createElement('button');
           termBtn.textContent = '🖥️ Terminal';
           termBtn.title = 'Open folder in Ghostty / Terminal';
@@ -1903,8 +2075,15 @@ function renderClientScript() {
       el.contentArea.appendChild(grid);
     }
 
-    async function openPreview(entry) {
+    async function openPreview(entry, opts = {}) {
       state.previewIndex = state.previewableEntries.findIndex((e) => e.path === entry.path);
+      state.activePreview = {
+        relativePath: entry.relativePath,
+        name: entry.name,
+        path: entry.path,
+        category: entry.category,
+        mode: opts.initialMode || null,
+      };
       const fileUrl = buildApiUrl('/api/file', { path: entry.relativePath });
       const downloadUrl = buildApiUrl('/api/file', { path: entry.relativePath, download: '1' });
 
@@ -1919,6 +2098,12 @@ function renderClientScript() {
       el.modalBody.style.padding = ['csv', 'word', 'excel', 'powerpoint', 'markdown'].includes(entry.category) ? '0' : '12px';
 
       function mountModeSwitcher(modes, initialMode, onSwitch) {
+        const effectiveInitial = (opts.initialMode && modes.some((m) => m.id === opts.initialMode))
+          ? opts.initialMode
+          : initialMode;
+        if (state.activePreview) {
+          state.activePreview.mode = effectiveInitial;
+        }
         const outer = document.createElement('div');
         outer.className = 'editor-shell';
         const bar = document.createElement('div');
@@ -1936,12 +2121,16 @@ function renderClientScript() {
         modes.forEach((m) => {
           const btn = document.createElement('button');
           btn.type = 'button';
-          btn.className = 'editor-btn' + (m.id === initialMode ? ' active' : '');
+          btn.className = 'editor-btn' + (m.id === effectiveInitial ? ' active' : '');
           btn.textContent = m.label;
           btn.onclick = () => {
             group.querySelectorAll('.editor-btn').forEach((b) => b.classList.remove('active'));
             btn.classList.add('active');
             el.modalBody._activeSaveHandler = null;
+            if (state.activePreview) {
+              state.activePreview.mode = m.id;
+              saveSessionState();
+            }
             onSwitch(m.id, stage);
           };
           group.appendChild(btn);
@@ -1951,7 +2140,7 @@ function renderClientScript() {
         outer.appendChild(bar);
         outer.appendChild(stage);
         el.modalBody.appendChild(outer);
-        onSwitch(initialMode, stage);
+        onSwitch(effectiveInitial, stage);
       }
 
       if (entry.category === 'image') {
@@ -2056,6 +2245,7 @@ function renderClientScript() {
       }
 
       el.previewModal.classList.add('open');
+      saveSessionState();
     }
 
     function closePreview() {
@@ -2063,10 +2253,12 @@ function renderClientScript() {
         try { window._activeOnlyOfficeEditor.destroyEditor(); } catch {}
         window._activeOnlyOfficeEditor = null;
       }
+      state.activePreview = null;
       el.modalBody._activeSaveHandler = null;
       cleanupViewerResources(el.modalBody);
       el.previewModal.classList.remove('open');
       el.modalBody.innerHTML = '';
+      saveSessionState();
     }
 
     function navigateMedia(delta) {
@@ -2079,20 +2271,33 @@ function renderClientScript() {
       el.startMenu.classList.remove('open');
       renderBuiltinWallpapers();
       el.wallpaperModal.classList.add('open');
+      saveSessionState();
       if (!state.unsplashPhotos.length) {
         searchUnsplash(el.unsplashQueryInput.value, false);
       }
     }
 
+    function closeWallpaperStudio() {
+      el.wallpaperModal.classList.remove('open');
+      saveSessionState();
+    }
+
     function openServerSettings() {
       el.startMenu.classList.remove('open');
       el.serverModal.classList.add('open');
+      saveSessionState();
+    }
+
+    function closeServerSettings() {
+      el.serverModal.classList.remove('open');
+      saveSessionState();
     }
 
     function setViewMode(mode) {
       state.viewMode = mode;
       el.viewToggleBtn.textContent = mode === 'list' ? 'Grid' : 'List';
       renderEntries();
+      saveSessionState();
     }
 
     // Window dragging on titlebar
@@ -2122,7 +2327,15 @@ function renderClientScript() {
         el.explorerWindow.style.top = nextTop + 'px';
       });
 
-      window.addEventListener('mouseup', () => { dragging = false; });
+      window.addEventListener('mouseup', () => {
+        if (!dragging) return;
+        dragging = false;
+        state.windowBounds = {
+          left: el.explorerWindow.offsetLeft,
+          top: el.explorerWindow.offsetTop,
+        };
+        saveSessionState();
+      });
 
       el.explorerTitlebar.addEventListener('dblclick', (e) => {
         if (e.target.closest('.win-tab, .win-new-tab-btn, .win-ctrl-btn')) return;
@@ -2155,9 +2368,9 @@ function renderClientScript() {
     };
     el.refreshBtn.onclick = () => browse(state.currentRelativePath, { recordHistory: false });
 
-    el.searchInput.oninput = (e) => { state.search = e.target.value; renderEntries(); };
-    el.sortSelect.onchange = (e) => { state.sortBy = e.target.value; renderEntries(); };
-    el.hiddenToggle.onchange = (e) => { state.showHidden = e.target.checked; el.refreshBtn.click(); };
+    el.searchInput.oninput = (e) => { state.search = e.target.value; renderEntries(); saveSessionState(); };
+    el.sortSelect.onchange = (e) => { state.sortBy = e.target.value; renderEntries(); saveSessionState(); };
+    el.hiddenToggle.onchange = (e) => { state.showHidden = e.target.checked; saveSessionState(); el.refreshBtn.click(); };
     el.viewToggleBtn.onclick = () => setViewMode(state.viewMode === 'list' ? 'grid' : 'list');
     el.statusListBtn.onclick = () => setViewMode('list');
     el.statusGridBtn.onclick = () => setViewMode('grid');
@@ -2168,6 +2381,13 @@ function renderClientScript() {
         return;
       }
       openInVsCode(state.currentRelativePath, state.currentPath);
+    };
+    el.openCurrentEditorBtn.onclick = () => {
+      if (!state.currentPath && state.externalEditor) {
+        showToast('Error: No folder loaded');
+        return;
+      }
+      openInExternalEditor(state.currentRelativePath, state.currentPath);
     };
     el.openCurrentGhosttyBtn.onclick = () => {
       if (!state.currentPath) {
@@ -2198,8 +2418,17 @@ function renderClientScript() {
     el.connectBtn.onclick = () => {
       state.apiBase = normalizeBase(el.apiBaseInput.value || window.location.origin);
       localStorage.setItem('lfs_api_base', state.apiBase);
-      el.serverModal.classList.remove('open');
+      if (el.externalEditorInput) {
+        saveExternalEditorSetting(el.externalEditorInput.value);
+      }
+      closeServerSettings();
       checkHealthAndLoad();
+    };
+    el.saveExternalEditorBtn.onclick = () => {
+      saveExternalEditorSetting(el.externalEditorInput.value);
+      showToast(state.externalEditor
+        ? 'External editor saved: ' + getExternalEditorLabel(state.externalEditor)
+        : 'External editor cleared');
     };
     el.downloadServerBtn.onclick = () => {
       const a = document.createElement('a');
@@ -2264,10 +2493,11 @@ function renderClientScript() {
     });
 
     // Wallpaper & Unsplash modal events
-    el.wallpaperCloseBtn.onclick = () => el.wallpaperModal.classList.remove('open');
-    el.wallpaperModal.onclick = (e) => { if (e.target === el.wallpaperModal) el.wallpaperModal.classList.remove('open'); };
+    el.wallpaperCloseBtn.onclick = closeWallpaperStudio;
+    el.wallpaperModal.onclick = (e) => { if (e.target === el.wallpaperModal) closeWallpaperStudio(); };
     el.unsplashSearchBtn.onclick = () => searchUnsplash(el.unsplashQueryInput.value, false);
     el.unsplashRandomBtn.onclick = () => searchUnsplash(el.unsplashQueryInput.value, true);
+    el.unsplashQueryInput.addEventListener('input', () => saveSessionState());
     el.unsplashQueryInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') searchUnsplash(el.unsplashQueryInput.value, false);
     });
@@ -2275,6 +2505,7 @@ function renderClientScript() {
       chip.onclick = () => {
         const q = chip.getAttribute('data-wp-query');
         el.unsplashQueryInput.value = q;
+        saveSessionState();
         searchUnsplash(q, false);
       };
     });
@@ -2285,8 +2516,8 @@ function renderClientScript() {
     };
 
     // Server modal events
-    el.serverCloseBtn.onclick = () => el.serverModal.classList.remove('open');
-    el.serverModal.onclick = (e) => { if (e.target === el.serverModal) el.serverModal.classList.remove('open'); };
+    el.serverCloseBtn.onclick = closeServerSettings;
+    el.serverModal.onclick = (e) => { if (e.target === el.serverModal) closeServerSettings(); };
 
     // Preview modal events
     el.modalCloseBtn.onclick = closePreview;
@@ -2313,8 +2544,8 @@ function renderClientScript() {
         if (!isEditing && e.key === 'ArrowLeft') navigateMedia(-1);
         if (!isEditing && e.key === 'ArrowRight') navigateMedia(1);
       } else if (e.key === 'Escape') {
-        el.wallpaperModal.classList.remove('open');
-        el.serverModal.classList.remove('open');
+        if (el.wallpaperModal.classList.contains('open')) closeWallpaperStudio();
+        if (el.serverModal.classList.contains('open')) closeServerSettings();
         el.startMenu.classList.remove('open');
       }
     });
@@ -2322,11 +2553,96 @@ function renderClientScript() {
     ${renderGitClientScript()}
 
     // Boot Windows 11 Desktop & Explorer
-    initWin11ChromeIcons();
-    applyWallpaper(state.wallpaperUrl);
-    updateTaskbarClock();
-    setInterval(updateTaskbarClock, 1000);
-    checkHealthAndLoad();
+    async function bootApp() {
+      initWin11ChromeIcons();
+      applyWallpaper(state.wallpaperUrl);
+      updateTaskbarClock();
+      setInterval(updateTaskbarClock, 1000);
+
+      const saved = loadSessionState();
+      if (saved) {
+        isRestoringSession = true;
+        try {
+          if (saved.viewMode === 'grid' || saved.viewMode === 'list') {
+            state.viewMode = saved.viewMode;
+            el.viewToggleBtn.textContent = saved.viewMode === 'list' ? 'Grid' : 'List';
+          }
+          if (typeof saved.showHidden === 'boolean') {
+            state.showHidden = saved.showHidden;
+            el.hiddenToggle.checked = saved.showHidden;
+          }
+          if (['name', 'size', 'date', 'type'].includes(saved.sortBy)) {
+            state.sortBy = saved.sortBy;
+            el.sortSelect.value = saved.sortBy;
+          }
+          if (typeof saved.search === 'string') {
+            state.search = saved.search;
+            el.searchInput.value = saved.search;
+          }
+          if (typeof saved.unsplashQuery === 'string' && saved.unsplashQuery.trim() && el.unsplashQueryInput) {
+            el.unsplashQueryInput.value = saved.unsplashQuery;
+          }
+          if (saved.windowBounds) {
+            applyWindowBounds(saved.windowBounds);
+          }
+          if (['normal', 'maximized', 'minimized', 'closed'].includes(saved.windowState)) {
+            setExplorerWindowState(saved.windowState);
+          }
+          if (Array.isArray(saved.tabs) && saved.tabs.length) {
+            state.tabs = saved.tabs.map((t) => {
+              const history = Array.isArray(t.history) && t.history.length ? t.history : [t.path || ''];
+              const idx = typeof t.historyIndex === 'number'
+                ? Math.min(Math.max(0, t.historyIndex), history.length - 1)
+                : history.length - 1;
+              return {
+                id: String(t.id || ('tab-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6))),
+                type: t.type === 'git' ? 'git' : 'folder',
+                path: String(t.path || ''),
+                title: String(t.title || getFolderTitle(t.path || '')),
+                history,
+                historyIndex: idx,
+              };
+            });
+            const hasActive = state.tabs.some((t) => t.id === saved.activeTabId);
+            state.activeTabId = hasActive ? saved.activeTabId : state.tabs[0].id;
+            renderTabs();
+            syncExplorerTabView(getActiveTab());
+          }
+        } finally {
+          isRestoringSession = false;
+        }
+      }
+
+      const ok = await checkHealthAndLoad();
+
+      if (saved) {
+        isRestoringSession = true;
+        try {
+          const active = getActiveTab();
+          if (active && active.type === 'git' && saved.gitActiveTab && ['changes', 'history', 'stashes'].includes(saved.gitActiveTab)) {
+            switchGitTab(saved.gitActiveTab);
+          }
+          if (saved.wallpaperModalOpen) openWallpaperStudio();
+          if (saved.serverModalOpen) openServerSettings();
+          if (ok && saved.preview && saved.preview.relativePath !== undefined) {
+            const match = state.entries.find((e) => e.relativePath === saved.preview.relativePath);
+            const entry = match || {
+              relativePath: saved.preview.relativePath,
+              name: saved.preview.name || getFolderTitle(saved.preview.relativePath),
+              path: saved.preview.path || saved.preview.relativePath,
+              category: saved.preview.category || 'text',
+            };
+            await openPreview(entry, { initialMode: saved.preview.mode });
+          }
+        } finally {
+          isRestoringSession = false;
+        }
+        saveSessionState();
+      }
+    }
+
+    window.addEventListener('beforeunload', saveSessionState);
+    bootApp();
   `;
 }
 
