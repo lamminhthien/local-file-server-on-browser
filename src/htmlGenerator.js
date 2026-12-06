@@ -1,3 +1,5 @@
+const { renderViewerStyles, renderViewerClientScript } = require('./viewerUtils');
+
 /**
  * Render CSS styles for the Chrome Local File Manager UI.
  */
@@ -337,6 +339,7 @@ function renderStyles() {
     }
     .toast.show { opacity: 1; transform: translateY(0); }
     .empty { text-align: center; color: var(--muted); padding: 48px 16px; }
+    ${renderViewerStyles()}
   `;
 }
 
@@ -354,6 +357,7 @@ function renderBody() {
         <label for="apiBaseInput" style="font-size:12px;color:var(--muted)">Local API:</label>
         <input id="apiBaseInput" type="text" placeholder="http://127.0.0.1:3456" />
         <button id="connectBtn">Connect</button>
+        <button id="downloadServerBtn" class="primary" title="Download standalone local-file-server.js to run the Local API on your machine">⬇ Download Local Server</button>
       </div>
     </header>
 
@@ -364,8 +368,11 @@ function renderBody() {
           <div id="rootList" class="root-list"></div>
         </div>
         <div style="font-size:12px;color:var(--muted);line-height:1.5">
-          <strong>Tip:</strong> Deploy this file on Vercel and point <em>Local API</em> to
-          <code>http://127.0.0.1:3456</code> running on your machine, or open directly from localhost.
+          <strong>Run Local API:</strong> Click <em>Download Local Server</em> above, then run:
+          <div style="margin-top:6px;display:flex;gap:6px;align-items:center">
+            <code style="background:var(--bg);padding:4px 6px;border-radius:6px;border:1px solid var(--border);font-size:11px;flex:1;overflow-x:auto;white-space:nowrap">node local-file-server.js</code>
+            <button id="copyRunCmdBtn" style="padding:4px 8px;font-size:11px" title="Copy command">📋</button>
+          </div>
         </div>
       </aside>
 
@@ -426,6 +433,7 @@ function renderBody() {
  */
 function renderClientScript() {
   return `
+    ${renderViewerClientScript()}
     const state = {
       apiBase: localStorage.getItem('lfs_api_base') || window.location.origin,
       currentPath: '',
@@ -443,6 +451,8 @@ function renderClientScript() {
       statusPill: document.getElementById('statusPill'),
       apiBaseInput: document.getElementById('apiBaseInput'),
       connectBtn: document.getElementById('connectBtn'),
+      downloadServerBtn: document.getElementById('downloadServerBtn'),
+      copyRunCmdBtn: document.getElementById('copyRunCmdBtn'),
       rootList: document.getElementById('rootList'),
       upBtn: document.getElementById('upBtn'),
       refreshBtn: document.getElementById('refreshBtn'),
@@ -505,7 +515,17 @@ function renderClientScript() {
 
     function getIcon(entry) {
       if (entry.isDirectory) return '📁';
-      const map = { image: '🖼️', pdf: '📕', video: '🎬', audio: '🎵', text: '📄' };
+      const map = {
+        image: '🖼️',
+        pdf: '📕',
+        video: '🎬',
+        audio: '🎵',
+        csv: '📊',
+        word: '📝',
+        excel: '📗',
+        powerpoint: '📽️',
+        text: '📄',
+      };
       return map[entry.category] || '📦';
     }
 
@@ -702,7 +722,9 @@ function renderClientScript() {
       el.modalOpenTabBtn.onclick = () => window.open(fileUrl, '_blank');
       el.modalDownloadBtn.onclick = () => window.open(downloadUrl, '_blank');
 
+      cleanupViewerResources(el.modalBody);
       el.modalBody.innerHTML = '';
+      el.modalBody.style.padding = ['csv', 'word', 'excel', 'powerpoint'].includes(entry.category) ? '0' : '12px';
 
       if (entry.category === 'image') {
         const img = document.createElement('img');
@@ -725,6 +747,36 @@ function renderClientScript() {
         audio.controls = true;
         audio.autoplay = true;
         el.modalBody.appendChild(audio);
+      } else if (entry.category === 'csv') {
+        el.modalBody.innerHTML = '<div class="empty">Loading CSV table...</div>';
+        try {
+          const text = await fetch(fileUrl).then((r) => r.text());
+          renderCsvViewer(el.modalBody, text, entry);
+        } catch (err) {
+          el.modalBody.innerHTML = '<div class="empty">Failed to load CSV: ' + escapeHtml(err.message) + '</div>';
+        }
+      } else if (entry.category === 'excel' || entry.category === 'word' || entry.category === 'powerpoint') {
+        el.modalBody.innerHTML = '<div class="empty">Loading ' + escapeHtml(entry.category) + ' preview...</div>';
+        try {
+          const buffer = await fetch(fileUrl).then((r) => {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.arrayBuffer();
+          });
+          if (entry.category === 'excel') {
+            await renderExcelViewer(el.modalBody, buffer, entry, downloadUrl);
+          } else if (entry.category === 'word') {
+            await renderWordViewer(el.modalBody, buffer, entry, downloadUrl);
+          } else {
+            await renderPowerPointViewer(el.modalBody, buffer, entry, downloadUrl);
+          }
+        } catch (err) {
+          renderUnsupportedOfficeNotice(
+            el.modalBody,
+            entry,
+            downloadUrl,
+            'Could not preview this file in browser: ' + err.message
+          );
+        }
       } else if (entry.category === 'text') {
         const pre = document.createElement('pre');
         pre.textContent = 'Loading...';
@@ -737,6 +789,7 @@ function renderClientScript() {
     }
 
     function closePreview() {
+      cleanupViewerResources(el.modalBody);
       el.previewModal.classList.remove('open');
       el.modalBody.innerHTML = '';
     }
@@ -753,6 +806,16 @@ function renderClientScript() {
       localStorage.setItem('lfs_api_base', state.apiBase);
       checkHealthAndLoad();
     };
+    el.downloadServerBtn.onclick = () => {
+      const a = document.createElement('a');
+      a.href = '/api/download-server';
+      a.download = 'local-file-server.js';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast('Downloading local-file-server.js — run: node local-file-server.js');
+    };
+    el.copyRunCmdBtn.onclick = () => copyText('node local-file-server.js', 'Run command copied');
     el.upBtn.onclick = () => {
       const crumbs = el.breadcrumbs.querySelectorAll('.crumb');
       if (crumbs.length >= 2) crumbs[crumbs.length - 2].click();

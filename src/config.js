@@ -72,11 +72,22 @@ const MIME_TYPES = {
   '.ts': 'text/plain; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
-  '.csv': 'text/csv; charset=utf-8',
   '.log': 'text/plain; charset=utf-8',
   '.xml': 'application/xml; charset=utf-8',
   '.yml': 'text/yaml; charset=utf-8',
   '.yaml': 'text/yaml; charset=utf-8',
+
+  // Tabular (CSV / TSV)
+  '.csv': 'text/csv; charset=utf-8',
+  '.tsv': 'text/tab-separated-values; charset=utf-8',
+
+  // Office Documents
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
 const EXTENSION_CATEGORIES = {
@@ -84,7 +95,11 @@ const EXTENSION_CATEGORIES = {
   pdf: new Set(['.pdf']),
   video: new Set(['.mp4', '.webm', '.ogg', '.mov', '.mkv', '.m4v']),
   audio: new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.opus']),
-  text: new Set(['.txt', '.md', '.json', '.js', '.ts', '.css', '.html', '.csv', '.log', '.xml', '.yml', '.yaml']),
+  csv: new Set(['.csv', '.tsv']),
+  word: new Set(['.doc', '.docx']),
+  excel: new Set(['.xls', '.xlsx']),
+  powerpoint: new Set(['.ppt', '.pptx']),
+  text: new Set(['.txt', '.md', '.json', '.js', '.ts', '.css', '.html', '.log', '.xml', '.yml', '.yaml']),
 };
 
 /**

@@ -1,7 +1,29 @@
+const fs = require('fs');
+const path = require('path');
 const { IS_VERCEL, ROOT_DIR } = require('./config');
 const { browseDirectory, getQuickRoots, streamFileResponse } = require('./filesystem');
 const { generateHtml } = require('./htmlGenerator');
 const { applyCorsHeaders } = require('./security');
+
+const BUNDLE_PATH = path.join(__dirname, '..', 'dist', 'local-file-server.js');
+
+/**
+ * Load the standalone single-file server bundle for download.
+ */
+async function readServerBundle() {
+  try {
+    return await fs.promises.readFile(BUNDLE_PATH);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    const fallbackPath = require.main && require.main.filename;
+    if (fallbackPath && fallbackPath.endsWith('.js')) {
+      return fs.promises.readFile(fallbackPath);
+    }
+    const notFound = new Error('Standalone server bundle not found. Run "npm run build:single" first.');
+    notFound.statusCode = 404;
+    throw notFound;
+  }
+}
 
 /**
  * Send a JSON response with proper status code and headers.
@@ -37,6 +59,17 @@ async function handleRequest(req, res, options = {}) {
       const html = generateHtml();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(req.method === 'HEAD' ? undefined : html);
+      return;
+    }
+
+    if (pathname === '/api/download-server') {
+      const bundle = await readServerBundle();
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="local-file-server.js"',
+        'Content-Length': bundle.length,
+      });
+      res.end(req.method === 'HEAD' ? undefined : bundle);
       return;
     }
 
