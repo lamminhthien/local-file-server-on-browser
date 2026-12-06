@@ -89,6 +89,7 @@ const MIME_TYPES = {
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xls': 'application/vnd.ms-excel',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12',
   '.ppt': 'application/vnd.ms-powerpoint',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
@@ -100,7 +101,7 @@ const EXTENSION_CATEGORIES = {
   audio: new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.opus']),
   csv: new Set(['.csv', '.tsv']),
   word: new Set(['.doc', '.docx']),
-  excel: new Set(['.xls', '.xlsx']),
+  excel: new Set(['.xls', '.xlsx', '.xlsm']),
   powerpoint: new Set(['.ppt', '.pptx']),
   text: new Set(['.txt', '.md', '.json', '.js', '.ts', '.css', '.html', '.log', '.xml', '.yml', '.yaml']),
 };
@@ -147,7 +148,7 @@ const path = require('path');
  */
 function applyCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
   res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -184,7 +185,8 @@ module.exports = {
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { getFileCategory, getMimeType } = require('./config');
+const { spawn } = require('child_process');
+const { IS_VERCEL, getFileCategory, getMimeType } = require('./config');
 const { resolveSafePath } = require('./security');
 
 const fsp = fs.promises;
@@ -432,11 +434,90 @@ async function streamFileResponse(req, res, requestedPath, rootDir, download = f
   fs.createReadStream(filePath).pipe(res);
 }
 
+/**
+ * Spawn a detached process and resolve once it starts, or reject on error.
+ */
+function spawnDetached(command, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+/**
+ * Launch Visual Studio Code for the given folder path.
+ */
+async function launchVsCode(targetPath) {
+  if (process.platform === 'darwin') {
+    try {
+      await spawnDetached('code', [targetPath]);
+      return;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      await spawnDetached('open', ['-a', 'Visual Studio Code', targetPath]);
+      return;
+    }
+  }
+
+  const command = process.platform === 'win32' ? 'code.cmd' : 'code';
+  try {
+    await spawnDetached(command, [targetPath]);
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      const error = new Error('Visual Studio Code CLI ("code") was not found in PATH.');
+      error.statusCode = 500;
+      throw error;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Validate a folder inside rootDir and open it in Visual Studio Code.
+ */
+async function openFolderInVsCode(requestedPath, rootDir, options = {}) {
+  if (IS_VERCEL) {
+    const error = new Error('Opening Visual Studio Code is only supported on a local server.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const targetPath = resolveSafePath(requestedPath, rootDir);
+
+  let stat;
+  try {
+    stat = await fsp.stat(targetPath);
+  } catch (err) {
+    const error = new Error(`Directory not found: ${targetPath}`);
+    error.statusCode = err.code === 'EACCES' ? 403 : 404;
+    throw error;
+  }
+
+  if (!stat.isDirectory()) {
+    const error = new Error('Target path is not a directory.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const launcher = options.launchVsCode || launchVsCode;
+  await launcher(targetPath);
+  return targetPath;
+}
+
 module.exports = {
   getQuickRoots,
   browseDirectory,
   buildBreadcrumbs,
   streamFileResponse,
+  openFolderInVsCode,
 };
 
   },
@@ -1766,6 +1847,12 @@ function renderStyles() {
       white-space: nowrap;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
+    .path-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
 
     .content {
       flex: 1;
@@ -1830,7 +1917,7 @@ function renderStyles() {
       white-space: nowrap;
     }
     .card-meta { font-size: 11px; color: var(--muted); }
-    .card-actions { display: flex; gap: 6px; margin-top: auto; }
+    .card-actions { display: flex; gap: 6px; margin-top: auto; flex-wrap: wrap; }
 
     .modal {
       position: fixed;
@@ -1970,7 +2057,10 @@ function renderBody() {
 
         <div class="path-banner">
           <span id="currentPathText" class="path-text">...</span>
-          <button id="copyCurrentPathBtn">📋 Copy Folder Path</button>
+          <div class="path-actions">
+            <button id="openCurrentVsCodeBtn" title="Open current folder in Visual Studio Code">💻 Open in VS Code</button>
+            <button id="copyCurrentPathBtn">📋 Copy Folder Path</button>
+          </div>
         </div>
 
         <div id="contentArea" class="content"></div>
@@ -2007,6 +2097,7 @@ function renderClientScript() {
     const state = {
       apiBase: localStorage.getItem('lfs_api_base') || window.location.origin,
       currentPath: '',
+      currentRelativePath: '',
       parentPath: null,
       entries: [],
       viewMode: 'list',
@@ -2032,6 +2123,7 @@ function renderClientScript() {
       hiddenToggle: document.getElementById('hiddenToggle'),
       viewToggleBtn: document.getElementById('viewToggleBtn'),
       currentPathText: document.getElementById('currentPathText'),
+      openCurrentVsCodeBtn: document.getElementById('openCurrentVsCodeBtn'),
       copyCurrentPathBtn: document.getElementById('copyCurrentPathBtn'),
       contentArea: document.getElementById('contentArea'),
       previewModal: document.getElementById('previewModal'),
@@ -2074,6 +2166,21 @@ function renderClientScript() {
         throw new Error(err.error || 'Request failed');
       }
       return res.json();
+    }
+
+    async function openInVsCode(relativePath, label) {
+      try {
+        const res = await fetch(buildApiUrl('/api/open-vscode', { path: relativePath || '' }), {
+          method: 'POST',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || res.statusText || 'Failed to open VS Code');
+        }
+        showToast('Opening in VS Code: ' + (label || data.path));
+      } catch (err) {
+        showToast('Error: ' + err.message);
+      }
     }
 
     function formatSize(bytes) {
@@ -2141,6 +2248,18 @@ function renderClientScript() {
       });
     }
 
+    function resolveEntryCategory(entry) {
+      if (entry.isDirectory) return 'folder';
+      const name = String(entry.name || '');
+      const dotIdx = name.lastIndexOf('.');
+      const ext = (entry.extension || (dotIdx >= 0 ? name.slice(dotIdx) : '')).toLowerCase();
+      if (ext === '.csv' || ext === '.tsv') return 'csv';
+      if (ext === '.doc' || ext === '.docx') return 'word';
+      if (ext === '.xls' || ext === '.xlsx' || ext === '.xlsm') return 'excel';
+      if (ext === '.ppt' || ext === '.pptx') return 'powerpoint';
+      return entry.category || 'other';
+    }
+
     async function browse(relativePath) {
       try {
         const data = await apiFetch('/api/browse', {
@@ -2148,8 +2267,13 @@ function renderClientScript() {
           hidden: state.showHidden ? '1' : '0',
         });
         state.currentPath = data.currentPath;
+        state.currentRelativePath = data.relativePath === '.' ? '' : data.relativePath;
         state.parentPath = data.parentPath;
-        state.entries = data.entries;
+        state.entries = (data.entries || []).map((entry) => ({
+          ...entry,
+          extension: entry.extension || (entry.name && entry.name.includes('.') ? '.' + entry.name.split('.').pop().toLowerCase() : ''),
+          category: resolveEntryCategory(entry),
+        }));
         el.currentPathText.textContent = data.currentPath;
         el.upBtn.disabled = !data.parentPath;
         renderBreadcrumbs(data.breadcrumbs);
@@ -2241,7 +2365,13 @@ function renderClientScript() {
         copyBtn.onclick = (e) => { e.stopPropagation(); copyText(entry.path); };
         actions.appendChild(copyBtn);
 
-        if (!entry.isDirectory) {
+        if (entry.isDirectory) {
+          const vsCodeBtn = document.createElement('button');
+          vsCodeBtn.textContent = '💻 VS Code';
+          vsCodeBtn.title = 'Open folder in Visual Studio Code';
+          vsCodeBtn.onclick = (e) => { e.stopPropagation(); openInVsCode(entry.relativePath, entry.name); };
+          actions.appendChild(vsCodeBtn);
+        } else {
           const openBtn = document.createElement('button');
           openBtn.textContent = '👁 Open';
           openBtn.onclick = (e) => { e.stopPropagation(); openEntry(entry); };
@@ -2270,10 +2400,19 @@ function renderClientScript() {
           '<div class="card-actions"></div>';
 
         card.querySelector('.card-name').textContent = entry.name;
+        const cardActions = card.querySelector('.card-actions');
         const copyBtn = document.createElement('button');
         copyBtn.textContent = '📋 Copy';
         copyBtn.onclick = (e) => { e.stopPropagation(); copyText(entry.path); };
-        card.querySelector('.card-actions').appendChild(copyBtn);
+        cardActions.appendChild(copyBtn);
+
+        if (entry.isDirectory) {
+          const vsCodeBtn = document.createElement('button');
+          vsCodeBtn.textContent = '💻 VS Code';
+          vsCodeBtn.title = 'Open folder in Visual Studio Code';
+          vsCodeBtn.onclick = (e) => { e.stopPropagation(); openInVsCode(entry.relativePath, entry.name); };
+          cardActions.appendChild(vsCodeBtn);
+        }
 
         grid.appendChild(card);
       });
@@ -2402,6 +2541,13 @@ function renderClientScript() {
       el.viewToggleBtn.textContent = state.viewMode === 'list' ? 'Grid' : 'List';
       renderEntries();
     };
+    el.openCurrentVsCodeBtn.onclick = () => {
+      if (!state.currentPath) {
+        showToast('Error: No folder loaded');
+        return;
+      }
+      openInVsCode(state.currentRelativePath, state.currentPath);
+    };
     el.copyCurrentPathBtn.onclick = () => copyText(state.currentPath, 'Folder path copied');
     el.modalCloseBtn.onclick = closePreview;
     el.prevMediaBtn.onclick = () => navigateMedia(-1);
@@ -2450,7 +2596,12 @@ module.exports = {
 const fs = require('fs');
 const path = require('path');
 const { IS_VERCEL, ROOT_DIR } = require('./config');
-const { browseDirectory, getQuickRoots, streamFileResponse } = require('./filesystem');
+const {
+  browseDirectory,
+  getQuickRoots,
+  openFolderInVsCode,
+  streamFileResponse,
+} = require('./filesystem');
 const { generateHtml } = require('./htmlGenerator');
 const { applyCorsHeaders } = require('./security');
 
@@ -2495,13 +2646,25 @@ async function handleRequest(req, res, options = {}) {
     return;
   }
 
+  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = parsedUrl.pathname;
+
+  if (req.method === 'POST' && pathname === '/api/open-vscode') {
+    try {
+      const reqPath = parsedUrl.searchParams.get('path') || '';
+      const openedPath = await openFolderInVsCode(reqPath, rootDir, options);
+      sendJson(res, 200, { ok: true, path: openedPath });
+    } catch (err) {
+      const status = err.statusCode || 500;
+      sendJson(res, status, { error: err.message || 'Internal server error' });
+    }
+    return;
+  }
+
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     sendJson(res, 405, { error: 'Method not allowed' });
     return;
   }
-
-  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = parsedUrl.pathname;
 
   try {
     if (pathname === '/' || pathname === '/index.html') {

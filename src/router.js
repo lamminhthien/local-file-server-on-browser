@@ -1,7 +1,12 @@
 const fs = require('fs');
 const path = require('path');
 const { IS_VERCEL, ROOT_DIR } = require('./config');
-const { browseDirectory, getQuickRoots, streamFileResponse } = require('./filesystem');
+const {
+  browseDirectory,
+  getQuickRoots,
+  openFolderInVsCode,
+  streamFileResponse,
+} = require('./filesystem');
 const { generateHtml } = require('./htmlGenerator');
 const { applyCorsHeaders } = require('./security');
 
@@ -46,13 +51,25 @@ async function handleRequest(req, res, options = {}) {
     return;
   }
 
+  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = parsedUrl.pathname;
+
+  if (req.method === 'POST' && pathname === '/api/open-vscode') {
+    try {
+      const reqPath = parsedUrl.searchParams.get('path') || '';
+      const openedPath = await openFolderInVsCode(reqPath, rootDir, options);
+      sendJson(res, 200, { ok: true, path: openedPath });
+    } catch (err) {
+      const status = err.statusCode || 500;
+      sendJson(res, status, { error: err.message || 'Internal server error' });
+    }
+    return;
+  }
+
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     sendJson(res, 405, { error: 'Method not allowed' });
     return;
   }
-
-  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = parsedUrl.pathname;
 
   try {
     if (pathname === '/' || pathname === '/index.html') {

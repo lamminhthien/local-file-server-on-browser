@@ -28,7 +28,7 @@ function createTempWorkspace() {
   return dir;
 }
 
-async function invokeHandler(reqPath, rootDir, headers = {}, method = 'GET') {
+async function invokeHandler(reqPath, rootDir, headers = {}, method = 'GET', options = {}) {
   const req = {
     url: reqPath,
     method,
@@ -60,7 +60,7 @@ async function invokeHandler(reqPath, rootDir, headers = {}, method = 'GET') {
     res.on('finish', resolve);
   });
 
-  await handleRequest(req, res, { rootDir });
+  await handleRequest(req, res, { rootDir, ...options });
   await finished;
 
   return {
@@ -82,6 +82,8 @@ test('Local File Manager server API and HTML generation', async (t) => {
     assert.match(res.headers['content-type'], /text\/html/);
     assert.match(res.body, /Local File Manager/);
     assert.match(res.body, /Copy Folder Path/);
+    assert.match(res.body, /Open in VS Code/);
+    assert.match(res.body, /openInVsCode/);
     assert.match(res.body, /Download Local Server/);
     assert.match(res.body, /renderCsvViewer/);
     assert.match(res.body, /renderWordViewer/);
@@ -147,6 +149,33 @@ test('Local File Manager server API and HTML generation', async (t) => {
     assert.equal(res.status, 206);
     assert.equal(res.headers['content-range'], 'bytes 0-3/16');
     assert.equal(res.body, '0123');
+  });
+
+  await t.test('POST /api/open-vscode opens folder and rejects invalid paths', async () => {
+    const opened = [];
+    const mockLauncher = async (targetPath) => {
+      opened.push(targetPath);
+    };
+
+    const okRes = await invokeHandler('/api/open-vscode?path=docs', rootDir, {}, 'POST', {
+      launchVsCode: mockLauncher,
+    });
+    assert.equal(okRes.status, 200);
+    assert.match(okRes.headers['access-control-allow-methods'], /POST/);
+    const okData = JSON.parse(okRes.body);
+    assert.equal(okData.ok, true);
+    assert.equal(okData.path, path.join(rootDir, 'docs'));
+    assert.deepEqual(opened, [path.join(rootDir, 'docs')]);
+
+    const fileRes = await invokeHandler('/api/open-vscode?path=photo.png', rootDir, {}, 'POST', {
+      launchVsCode: mockLauncher,
+    });
+    assert.equal(fileRes.status, 400);
+
+    const traversalRes = await invokeHandler('/api/open-vscode?path=../../etc', rootDir, {}, 'POST', {
+      launchVsCode: mockLauncher,
+    });
+    assert.equal(traversalRes.status, 403);
   });
 
   await t.test('viewerUtils parses CSV with quotes, newlines, and delimiters', () => {

@@ -86,6 +86,7 @@ const MIME_TYPES = {
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xls': 'application/vnd.ms-excel',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12',
   '.ppt': 'application/vnd.ms-powerpoint',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
@@ -97,7 +98,7 @@ const EXTENSION_CATEGORIES = {
   audio: new Set(['.mp3', '.wav', '.m4a', '.flac', '.aac', '.opus']),
   csv: new Set(['.csv', '.tsv']),
   word: new Set(['.doc', '.docx']),
-  excel: new Set(['.xls', '.xlsx']),
+  excel: new Set(['.xls', '.xlsx', '.xlsm']),
   powerpoint: new Set(['.ppt', '.pptx']),
   text: new Set(['.txt', '.md', '.json', '.js', '.ts', '.css', '.html', '.log', '.xml', '.yml', '.yaml']),
 };

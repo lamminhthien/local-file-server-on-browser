@@ -1,7 +1,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { getFileCategory, getMimeType } = require('./config');
+const { spawn } = require('child_process');
+const { IS_VERCEL, getFileCategory, getMimeType } = require('./config');
 const { resolveSafePath } = require('./security');
 
 const fsp = fs.promises;
@@ -249,9 +250,88 @@ async function streamFileResponse(req, res, requestedPath, rootDir, download = f
   fs.createReadStream(filePath).pipe(res);
 }
 
+/**
+ * Spawn a detached process and resolve once it starts, or reject on error.
+ */
+function spawnDetached(command, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+/**
+ * Launch Visual Studio Code for the given folder path.
+ */
+async function launchVsCode(targetPath) {
+  if (process.platform === 'darwin') {
+    try {
+      await spawnDetached('code', [targetPath]);
+      return;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      await spawnDetached('open', ['-a', 'Visual Studio Code', targetPath]);
+      return;
+    }
+  }
+
+  const command = process.platform === 'win32' ? 'code.cmd' : 'code';
+  try {
+    await spawnDetached(command, [targetPath]);
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      const error = new Error('Visual Studio Code CLI ("code") was not found in PATH.');
+      error.statusCode = 500;
+      throw error;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Validate a folder inside rootDir and open it in Visual Studio Code.
+ */
+async function openFolderInVsCode(requestedPath, rootDir, options = {}) {
+  if (IS_VERCEL) {
+    const error = new Error('Opening Visual Studio Code is only supported on a local server.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const targetPath = resolveSafePath(requestedPath, rootDir);
+
+  let stat;
+  try {
+    stat = await fsp.stat(targetPath);
+  } catch (err) {
+    const error = new Error(`Directory not found: ${targetPath}`);
+    error.statusCode = err.code === 'EACCES' ? 403 : 404;
+    throw error;
+  }
+
+  if (!stat.isDirectory()) {
+    const error = new Error('Target path is not a directory.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const launcher = options.launchVsCode || launchVsCode;
+  await launcher(targetPath);
+  return targetPath;
+}
+
 module.exports = {
   getQuickRoots,
   browseDirectory,
   buildBreadcrumbs,
   streamFileResponse,
+  openFolderInVsCode,
 };

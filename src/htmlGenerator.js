@@ -196,6 +196,12 @@ function renderStyles() {
       white-space: nowrap;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
+    .path-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
 
     .content {
       flex: 1;
@@ -260,7 +266,7 @@ function renderStyles() {
       white-space: nowrap;
     }
     .card-meta { font-size: 11px; color: var(--muted); }
-    .card-actions { display: flex; gap: 6px; margin-top: auto; }
+    .card-actions { display: flex; gap: 6px; margin-top: auto; flex-wrap: wrap; }
 
     .modal {
       position: fixed;
@@ -400,7 +406,10 @@ function renderBody() {
 
         <div class="path-banner">
           <span id="currentPathText" class="path-text">...</span>
-          <button id="copyCurrentPathBtn">📋 Copy Folder Path</button>
+          <div class="path-actions">
+            <button id="openCurrentVsCodeBtn" title="Open current folder in Visual Studio Code">💻 Open in VS Code</button>
+            <button id="copyCurrentPathBtn">📋 Copy Folder Path</button>
+          </div>
         </div>
 
         <div id="contentArea" class="content"></div>
@@ -437,6 +446,7 @@ function renderClientScript() {
     const state = {
       apiBase: localStorage.getItem('lfs_api_base') || window.location.origin,
       currentPath: '',
+      currentRelativePath: '',
       parentPath: null,
       entries: [],
       viewMode: 'list',
@@ -462,6 +472,7 @@ function renderClientScript() {
       hiddenToggle: document.getElementById('hiddenToggle'),
       viewToggleBtn: document.getElementById('viewToggleBtn'),
       currentPathText: document.getElementById('currentPathText'),
+      openCurrentVsCodeBtn: document.getElementById('openCurrentVsCodeBtn'),
       copyCurrentPathBtn: document.getElementById('copyCurrentPathBtn'),
       contentArea: document.getElementById('contentArea'),
       previewModal: document.getElementById('previewModal'),
@@ -504,6 +515,21 @@ function renderClientScript() {
         throw new Error(err.error || 'Request failed');
       }
       return res.json();
+    }
+
+    async function openInVsCode(relativePath, label) {
+      try {
+        const res = await fetch(buildApiUrl('/api/open-vscode', { path: relativePath || '' }), {
+          method: 'POST',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || res.statusText || 'Failed to open VS Code');
+        }
+        showToast('Opening in VS Code: ' + (label || data.path));
+      } catch (err) {
+        showToast('Error: ' + err.message);
+      }
     }
 
     function formatSize(bytes) {
@@ -571,6 +597,18 @@ function renderClientScript() {
       });
     }
 
+    function resolveEntryCategory(entry) {
+      if (entry.isDirectory) return 'folder';
+      const name = String(entry.name || '');
+      const dotIdx = name.lastIndexOf('.');
+      const ext = (entry.extension || (dotIdx >= 0 ? name.slice(dotIdx) : '')).toLowerCase();
+      if (ext === '.csv' || ext === '.tsv') return 'csv';
+      if (ext === '.doc' || ext === '.docx') return 'word';
+      if (ext === '.xls' || ext === '.xlsx' || ext === '.xlsm') return 'excel';
+      if (ext === '.ppt' || ext === '.pptx') return 'powerpoint';
+      return entry.category || 'other';
+    }
+
     async function browse(relativePath) {
       try {
         const data = await apiFetch('/api/browse', {
@@ -578,8 +616,13 @@ function renderClientScript() {
           hidden: state.showHidden ? '1' : '0',
         });
         state.currentPath = data.currentPath;
+        state.currentRelativePath = data.relativePath === '.' ? '' : data.relativePath;
         state.parentPath = data.parentPath;
-        state.entries = data.entries;
+        state.entries = (data.entries || []).map((entry) => ({
+          ...entry,
+          extension: entry.extension || (entry.name && entry.name.includes('.') ? '.' + entry.name.split('.').pop().toLowerCase() : ''),
+          category: resolveEntryCategory(entry),
+        }));
         el.currentPathText.textContent = data.currentPath;
         el.upBtn.disabled = !data.parentPath;
         renderBreadcrumbs(data.breadcrumbs);
@@ -671,7 +714,13 @@ function renderClientScript() {
         copyBtn.onclick = (e) => { e.stopPropagation(); copyText(entry.path); };
         actions.appendChild(copyBtn);
 
-        if (!entry.isDirectory) {
+        if (entry.isDirectory) {
+          const vsCodeBtn = document.createElement('button');
+          vsCodeBtn.textContent = '💻 VS Code';
+          vsCodeBtn.title = 'Open folder in Visual Studio Code';
+          vsCodeBtn.onclick = (e) => { e.stopPropagation(); openInVsCode(entry.relativePath, entry.name); };
+          actions.appendChild(vsCodeBtn);
+        } else {
           const openBtn = document.createElement('button');
           openBtn.textContent = '👁 Open';
           openBtn.onclick = (e) => { e.stopPropagation(); openEntry(entry); };
@@ -700,10 +749,19 @@ function renderClientScript() {
           '<div class="card-actions"></div>';
 
         card.querySelector('.card-name').textContent = entry.name;
+        const cardActions = card.querySelector('.card-actions');
         const copyBtn = document.createElement('button');
         copyBtn.textContent = '📋 Copy';
         copyBtn.onclick = (e) => { e.stopPropagation(); copyText(entry.path); };
-        card.querySelector('.card-actions').appendChild(copyBtn);
+        cardActions.appendChild(copyBtn);
+
+        if (entry.isDirectory) {
+          const vsCodeBtn = document.createElement('button');
+          vsCodeBtn.textContent = '💻 VS Code';
+          vsCodeBtn.title = 'Open folder in Visual Studio Code';
+          vsCodeBtn.onclick = (e) => { e.stopPropagation(); openInVsCode(entry.relativePath, entry.name); };
+          cardActions.appendChild(vsCodeBtn);
+        }
 
         grid.appendChild(card);
       });
@@ -831,6 +889,13 @@ function renderClientScript() {
       state.viewMode = state.viewMode === 'list' ? 'grid' : 'list';
       el.viewToggleBtn.textContent = state.viewMode === 'list' ? 'Grid' : 'List';
       renderEntries();
+    };
+    el.openCurrentVsCodeBtn.onclick = () => {
+      if (!state.currentPath) {
+        showToast('Error: No folder loaded');
+        return;
+      }
+      openInVsCode(state.currentRelativePath, state.currentPath);
     };
     el.copyCurrentPathBtn.onclick = () => copyText(state.currentPath, 'Folder path copied');
     el.modalCloseBtn.onclick = closePreview;
